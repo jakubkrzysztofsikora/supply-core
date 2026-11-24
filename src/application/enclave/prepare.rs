@@ -1,0 +1,653 @@
+use super::{
+    client::read_relative,
+    policy, read_file,
+    worker::{bind, collect, sandbox_command, spawn, Capture, Cgroup},
+};
+use crate::{
+    adapters::{crypto::ShaHasher, npm::validate_locked_registry_source},
+    ports::Hasher,
+};
+use anyhow::{ensure, Context, Result};
+use clap::Args;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+const MAX_RUNTIME: u64 = 384 * 1024 * 1024;
+const MAX_APP: u64 = 64 * 1024 * 1024;
+const REGISTRY: &str = "https://registry.npmjs.org/";
+const INSTALLER: &str = r#"
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+copyFileSync('/npm-input/package.json', '/app/package.json');
+copyFileSync('/npm-input/package-lock.json', '/app/package-lock.json');
+writeFileSync('/scratch/npm-user', '');
+writeFileSync('/scratch/npm-global', '');
+const run = (...args) => {
+  const result = spawnSync('/usr/bin/node', ['/usr/lib/npm/bin/npm-cli.js',
+    '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
+    '--cache=/scratch/cache', '--userconfig=/scratch/npm-user', '--globalconfig=/scratch/npm-global',
+    ...args
+  ], {stdio: ['ignore', 2, 2]});
+  if (result.status !== 0) process.exit(1);
+};
+for (const file of readdirSync('/archives').sort()) run('cache', 'add', '/archives/' + file);
+run('ci');
+mkdirSync('/app/node_modules', {recursive: true});
+const packed = spawnSync('/usr/bin/tar', ['--hard-dereference', '-cf', '-', 'node_modules'],
+  {stdio: 'inherit'});
+if (packed.status !== 0) process.exit(1);
+"#;
+
+#[derive(Args)]
+pub struct Prepare {
+    #[arg(long, default_value = "supply-enclave.toml")]
+    manifest: PathBuf,
+    #[arg(long)]
+    target: String,
+    /// Reviewed tar containing regular files and directories for the guest runtime.
+    #[arg(long)]
+    runtime: PathBuf,
+    /// Trusted static bubblewrap binary, also used in the guest.
+    #[arg(long)]
+    bubblewrap: PathBuf,
+    /// Delegated cgroup v2 parent with cpu, memory and pids enabled for the npm staging job.
+    #[arg(long)]
+    staging_cgroup: Option<PathBuf>,
+    /// Curated source tree to include in the guest.
+    #[arg(long)]
+    app: PathBuf,
+    /// New output directory for the prepared and policy-bound bundle.
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long)]
+    timings: bool,
+}
+
+impl Prepare {
+    pub fn run(self) -> Result<()> {
+        let start = Instant::now();
+        let groups = policy::load(&self.manifest)?;
+        let group = policy::for_target(&groups, &self.target)?;
+        let parent = self
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        ensure!(
+            !self.output.exists(),
+            "bundle output must be a new directory"
+        );
+        let temp = tempfile::tempdir_in(parent)?;
+        let root = temp.path().canonicalize()?;
+        let runtime = root.join("runtime");
+        let app = root.join("app");
+        fs::create_dir(&runtime)?;
+        fs::create_dir(&app)?;
+        let mut archive = File::open(&self.runtime)?;
+        ensure!(
+            archive.metadata()?.is_file() && archive.metadata()?.len() <= MAX_RUNTIME,
+            "invalid runtime tar"
+        );
+        let mut hash = Sha256::new();
+        let mut approved_snapshot = tempfile::tempfile()?;
+        {
+            let mut source = Read::by_ref(&mut archive).take(MAX_RUNTIME + 1);
+            let mut buffer = [0; 65536];
+            loop {
+                let count = source.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&buffer[..count]);
+                approved_snapshot.write_all(&buffer[..count])?;
+            }
+        }
+        ensure!(
+            approved_snapshot.metadata()?.len() <= MAX_RUNTIME
+                && hex::encode(hash.finalize()) == group.permissions.runtime_sha256,
+            "runtime tar digest does not match policy"
+        );
+        approved_snapshot.rewind()?;
+        extract_runtime(approved_snapshot, &runtime)?;
+        copy_application(&self.app, &app, &group.permissions.app_files)?;
+        for program in group.targets.values() {
+            if let policy::Program::Call {
+                adapter,
+                adapter_sha256,
+                ..
+            } = program
+            {
+                let bytes = read_relative(&app, adapter, policy::MAX_FILE)?;
+                ensure!(
+                    hex::encode(Sha256::digest(bytes)) == *adapter_sha256,
+                    "application adapter digest does not match policy"
+                );
+            }
+        }
+        let bwrap_path = self.bubblewrap.canonicalize()?;
+        ensure!(
+            bwrap_path.metadata()?.is_file()
+                && bwrap_path.metadata()?.permissions().mode() & 0o111 != 0,
+            "expected an executable Bubblewrap file"
+        );
+        let elf = std::process::Command::new("readelf")
+            .env("LC_ALL", "C")
+            .args(["-hlW"])
+            .arg(&bwrap_path)
+            .output()?;
+        ensure!(
+            elf.status.success()
+                && String::from_utf8_lossy(&elf.stdout).contains("X86-64")
+                && !String::from_utf8_lossy(&elf.stdout).contains("INTERP"),
+            "guest bubblewrap must be a static executable"
+        );
+        if let Some(closure) = &group.permissions.npm {
+            let staging_cgroup = self
+                .staging_cgroup
+                .as_deref()
+                .context("npm requires --staging-cgroup")?;
+            fetch_and_install(
+                &root,
+                &app,
+                &runtime,
+                &bwrap_path,
+                closure,
+                staging_cgroup,
+                self.timings,
+            )?;
+        }
+        fs::write(root.join("policy.json"), group.bytes()?)?;
+        let bundled_bwrap = root.join("supply-bwrap");
+        fs::copy(bwrap_path, &bundled_bwrap)?;
+        let identity = serde_json_canonicalizer::to_vec(&serde_json::json!({
+            "format": 1,
+            "platform": "x86_64-linux",
+            "policy_sha256": group.digest()?,
+            "bubblewrap_sha256": sha256_file(&bundled_bwrap)?,
+            "runner_sha256": sha256_file(&std::env::current_exe()?)?,
+        }))?;
+        let bundle_key = hex::encode(Sha256::digest(&identity));
+        fs::write(root.join("bundle.json"), identity)?;
+        super::client::rename_directory(&root, &self.output)?;
+        if self.timings {
+            eprintln!(
+                "{}",
+                serde_json::json!({"prepare_ms": start.elapsed().as_millis()})
+            );
+        }
+        println!("{bundle_key}");
+        Ok(())
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn extract_runtime(archive: File, target: &Path) -> Result<()> {
+    let mut total = 0_u64;
+    for (index, entry) in tar::Archive::new(archive).entries()?.enumerate() {
+        ensure!(index < 20_000, "runtime has too many entries");
+        let mut entry = entry?;
+        let name = entry.path()?;
+        let name = name
+            .to_str()
+            .context("non-UTF-8 runtime entry")?
+            .trim_end_matches('/');
+        ensure!(
+            policy::file_path(name)
+                && matches!(
+                    name.split('/').next(),
+                    Some("usr" | "lib" | "lib64" | "bin" | "etc")
+                ),
+            "invalid runtime archive path"
+        );
+        let destination = target.join(name);
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(destination)?;
+        } else {
+            ensure!(
+                entry.header().entry_type().is_file(),
+                "unexpected runtime archive entry type"
+            );
+            total = total
+                .checked_add(entry.size())
+                .context("runtime size overflow")?;
+            ensure!(total <= MAX_RUNTIME, "expanded runtime exceeds size limit");
+            fs::create_dir_all(destination.parent().context("runtime path lacks parent")?)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)?;
+            io::copy(&mut entry, &mut file)?;
+            file.set_permissions(fs::Permissions::from_mode(
+                0o644 | (entry.header().mode()? & 0o111),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_application(
+    source: &Path,
+    destination: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut total = 0_u64;
+    for (name, expected) in files {
+        let bytes = read_relative(
+            source,
+            name,
+            (MAX_APP - total).min(8 * 1024 * 1024) as usize,
+        )?;
+        total += bytes.len() as u64;
+        ensure!(
+            hex::encode(Sha256::digest(&bytes)) == *expected,
+            "application file digest mismatch: {name}"
+        );
+        let path = destination.join(name);
+        fs::create_dir_all(path.parent().context("application path lacks a parent")?)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn lock_urls(lock: &[u8]) -> Result<BTreeMap<String, String>> {
+    let lock: serde_json::Value = serde_json::from_slice(lock)?;
+    ensure!(
+        lock["lockfileVersion"].as_u64() == Some(3),
+        "prepare requires npm lockfile version 3"
+    );
+    let packages = lock["packages"]
+        .as_object()
+        .context("npm lock is missing packages")?;
+    ensure!(
+        packages.len() <= 4096 && packages.contains_key(""),
+        "unsupported npm lock layout"
+    );
+    let mut archives = BTreeMap::new();
+    for (path, record) in packages {
+        if path.is_empty() {
+            ensure!(
+                record.get("workspaces").is_none(),
+                "npm workspaces are unsupported"
+            );
+            continue;
+        }
+        ensure!(
+            path.starts_with("node_modules/")
+                && policy::file_path(path)
+                && record["link"].as_bool() != Some(true)
+                && record["inBundle"].as_bool() != Some(true),
+            "unsupported npm dependency entry"
+        );
+        let url = record["resolved"]
+            .as_str()
+            .context("npm dependency is missing its resolved URL")?;
+        ensure!(
+            url.starts_with(REGISTRY) && url.ends_with(".tgz"),
+            "npm dependency must use the public registry"
+        );
+        validate_locked_registry_source(Some(url), REGISTRY, path)?;
+        let integrity = record["integrity"]
+            .as_str()
+            .context("npm dependency is missing integrity")?;
+        ShaHasher.verified_npm_reader(Box::new(io::empty()), integrity)?;
+        if let Some(previous) = archives.insert(url.to_owned(), integrity.to_owned()) {
+            ensure!(previous == integrity, "inconsistent npm archive integrity");
+        }
+    }
+    Ok(archives)
+}
+
+fn fetch_and_install(
+    bundle: &Path,
+    app: &Path,
+    runtime: &Path,
+    bwrap: &Path,
+    closure: &policy::NpmClosure,
+    staging_cgroup: &Path,
+    timings: bool,
+) -> Result<()> {
+    let manifest = read_file(&app.join("package.json"), policy::MAX_FILE)?;
+    let lock = read_file(&app.join("package-lock.json"), 4 * policy::MAX_FILE)?;
+    ensure!(
+        hex::encode(Sha256::digest(manifest)) == closure.manifest_sha256
+            && hex::encode(Sha256::digest(&lock)) == closure.lock_sha256,
+        "npm inputs do not match policy"
+    );
+    let archives = lock_urls(&lock)?;
+    let staging = tempfile::tempdir_in(bundle)?;
+    let downloads = staging.path().join("downloads");
+    fs::create_dir(&downloads)?;
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .https_only(true)
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let fetch_start = Instant::now();
+    let fetch_deadline = fetch_start + Duration::from_secs(240);
+    let mut remaining = 128 * 1024 * 1024;
+    for (index, (url, integrity)) in archives.into_iter().enumerate() {
+        let timeout = fetch_deadline
+            .checked_duration_since(Instant::now())
+            .context("npm download deadline exceeded")?
+            .min(Duration::from_secs(30));
+        let response = client
+            .get(url)
+            .timeout(timeout)
+            .send()?
+            .error_for_status()?;
+        ensure!(
+            response.status().is_success(),
+            "npm registry response was not successful"
+        );
+        let mut source = ShaHasher.verified_npm_reader(Box::new(response), &integrity)?;
+        let mut archive = File::create(downloads.join(format!("{index:04}.tgz")))?;
+        let copied = io::copy(
+            &mut Read::by_ref(&mut source).take(remaining + 1),
+            &mut archive,
+        )?;
+        ensure!(copied <= remaining, "npm archives exceed download limit");
+        remaining -= copied;
+    }
+    let fetched = Instant::now();
+    let script = staging.path().join("install.mjs");
+    fs::write(&script, INSTALLER)?;
+    let limits = policy::Limits {
+        memory_mib: 640,
+        processes: 64,
+        timeout_ms: 240_000,
+        output_bytes: policy::MAX_FILE,
+        scratch_mib: 64,
+    };
+    let staging_cgroup =
+        Cgroup::under(staging_cgroup, &limits).context("npm staging cgroup is unavailable")?;
+    install_offline(
+        app,
+        runtime,
+        bwrap,
+        &downloads,
+        &script,
+        Some(&staging_cgroup),
+    )?;
+    if timings {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "download_ms": fetched.duration_since(fetch_start).as_millis(),
+                "install_ms": fetched.elapsed().as_millis()
+            })
+        );
+    }
+    Ok(())
+}
+
+fn install_offline(
+    app: &Path,
+    runtime: &Path,
+    bwrap: &Path,
+    downloads: &Path,
+    script: &Path,
+    cgroup: Option<&Cgroup>,
+) -> Result<()> {
+    let mut cmd = sandbox_command(bwrap, runtime)?;
+    bind(
+        &mut cmd,
+        false,
+        &app.join("package.json"),
+        "/npm-input/package.json",
+    );
+    bind(
+        &mut cmd,
+        false,
+        &app.join("package-lock.json"),
+        "/npm-input/package-lock.json",
+    );
+    bind(&mut cmd, false, downloads, "/archives");
+    bind(&mut cmd, false, script, "/supply-install.mjs");
+    cmd.args([
+        "--size",
+        "67108864",
+        "--perms",
+        "0777",
+        "--tmpfs",
+        "/app",
+        "--size",
+        "134217728",
+        "--perms",
+        "0777",
+        "--tmpfs",
+        "/scratch",
+        "--chdir",
+        "/app",
+        "--",
+        "/usr/bin/node",
+        "/supply-install.mjs",
+    ]);
+    let process = spawn(cmd, Stdio::null(), cgroup)?;
+    let Capture::Exited(status, packed, _) = collect(
+        process,
+        80 * 1024 * 1024,
+        Instant::now() + Duration::from_secs(240),
+        cgroup,
+    )?
+    else {
+        anyhow::bail!("offline npm installation exceeded staging limits");
+    };
+    ensure!(status.success(), "offline npm installation failed");
+    extract_installed(&packed, app)
+}
+
+fn extract_installed(bytes: &[u8], app: &Path) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut links = BTreeMap::new();
+    let mut total = 0_u64;
+    for (index, entry) in tar::Archive::new(bytes).entries()?.enumerate() {
+        ensure!(index < 20_000, "installed npm tree has too many files");
+        let mut entry = entry?;
+        let name = entry
+            .path()?
+            .to_str()
+            .context("invalid npm archive path")?
+            .trim_end_matches('/')
+            .to_owned();
+        ensure!(
+            policy::file_path(&name)
+                && (name == "node_modules" || name.starts_with("node_modules/"))
+                && seen.insert(name.clone()),
+            "invalid or duplicate installed npm path"
+        );
+        let path = app.join(&name);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            fs::create_dir_all(path)?;
+        } else if kind.is_file() {
+            total = total
+                .checked_add(entry.size())
+                .context("invalid npm file size")?;
+            ensure!(total <= MAX_APP, "installed npm tree exceeds its limit");
+            fs::create_dir_all(path.parent().context("npm path lacks a parent")?)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            io::copy(&mut entry, &mut file)?;
+            file.set_permissions(fs::Permissions::from_mode(
+                0o644 | (entry.header().mode()? & 0o111),
+            ))?;
+        } else if kind.is_symlink() {
+            ensure!(
+                name.split('/').rev().nth(1) == Some(".bin"),
+                "unexpected npm symlink"
+            );
+            let target = entry
+                .link_name()?
+                .context("npm symlink is missing its target")?;
+            let target = target.to_str().context("invalid npm symlink target")?;
+            ensure!(
+                target.len() <= 240
+                    && !target.contains(['\\', ':'])
+                    && !target.chars().any(char::is_control),
+                "invalid npm symlink target"
+            );
+            let mut resolved = name.split('/').collect::<Vec<_>>();
+            resolved.pop();
+            for part in target.split('/') {
+                match part {
+                    ".." => {
+                        ensure!(resolved.len() > 1, "npm symlink escapes dependencies");
+                        resolved.pop();
+                    }
+                    "" | "." => anyhow::bail!("invalid npm symlink component"),
+                    part => resolved.push(part),
+                }
+            }
+            let resolved = resolved.join("/");
+            links.insert(name, (target.to_owned(), resolved));
+        } else {
+            anyhow::bail!("unexpected installed npm entry type");
+        }
+    }
+    // Install links last so archive paths can never traverse them during extraction.
+    for (path, (link, resolved)) in links {
+        ensure!(
+            app.join(resolved).symlink_metadata()?.is_file(),
+            "npm bin target must be a regular file"
+        );
+        let path = app.join(path);
+        fs::create_dir_all(path.parent().context("npm link lacks a parent")?)?;
+        std::os::unix::fs::symlink(link, path)?;
+    }
+    ensure!(
+        app.join("node_modules").is_dir(),
+        "installer did not produce a dependency tree"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::enclave::wire;
+    use sha2::Sha512;
+
+    #[test]
+    fn registry_locks_are_strict_and_integrity_is_checked() -> Result<()> {
+        let tarball = b"test archive";
+        let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(tarball)));
+        let lock = |url: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "lockfileVersion": 3,
+                "packages": {"": {}, "node_modules/demo": {"resolved": url, "integrity": &integrity}}
+            }))
+        };
+        let registry = "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz";
+        let found = lock_urls(&lock(registry)?)?;
+        assert_eq!(found.get(registry), Some(&integrity));
+        assert!(lock_urls(&lock("https://example.com/demo.tgz")?).is_err());
+        let mut bad =
+            ShaHasher.verified_npm_reader(Box::new(io::Cursor::new(b"wrong bytes")), &integrity)?;
+        assert!(io::copy(&mut bad, &mut io::sink()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_tree_allows_only_contained_bin_symlinks() -> Result<()> {
+        let archive = |target: &str| -> Result<Vec<u8>> {
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive.append_data(&mut header, "node_modules/demo/run", b"ok".as_slice())?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            archive.append_link(&mut header, "node_modules/.bin/demo", target)?;
+            Ok(archive.into_inner()?)
+        };
+        let app = tempfile::tempdir()?;
+        extract_installed(&archive("../demo/run")?, app.path())?;
+        assert_eq!(fs::read(app.path().join("node_modules/.bin/demo"))?, b"ok");
+        let other = tempfile::tempdir()?;
+        assert!(extract_installed(&archive("../../outside")?, other.path()).is_err());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires SUPPLY_TEST_NODE, SUPPLY_TEST_NPM and working Bubblewrap"]
+    fn npm_installs_verified_archives_offline_inside_bubblewrap() -> Result<()> {
+        let node = std::env::var_os("SUPPLY_TEST_NODE").context("set SUPPLY_TEST_NODE")?;
+        let npm = std::env::var_os("SUPPLY_TEST_NPM").context("set SUPPLY_TEST_NPM")?;
+        let work = tempfile::tempdir()?;
+        let runtime = work.path().join("runtime");
+        fs::create_dir_all(runtime.join("usr/bin"))?;
+        fs::create_dir_all(runtime.join("usr/lib/npm"))?;
+        fs::copy(node, runtime.join("usr/bin/node"))?;
+        fs::copy("/usr/bin/tar", runtime.join("usr/bin/tar"))?;
+        ensure!(
+            std::process::Command::new("cp")
+                .arg("-a")
+                .arg(Path::new(&npm).join("."))
+                .arg(runtime.join("usr/lib/npm"))
+                .status()?
+                .success(),
+            "cannot stage npm fixture runtime"
+        );
+        for path in ["lib", "lib64"] {
+            let source = Path::new("/").join(path);
+            if source.is_dir() {
+                std::os::unix::fs::symlink(source, runtime.join(path))?;
+            }
+        }
+        let app = work.path().join("app");
+        let archives = work.path().join("archives");
+        fs::create_dir(&app)?;
+        fs::create_dir(&archives)?;
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let package =
+            br#"{"name":"fixture","version":"1.0.0","scripts":{"install":"touch marker"}}"#;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(package.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "package/package.json", package.as_slice())?;
+        let archive = tar.into_inner()?.finish()?;
+        let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(&archive)));
+        fs::write(archives.join("fixture.tgz"), archive)?;
+        let root =
+            serde_json::json!({"name":"app","version":"1.0.0","dependencies":{"fixture":"1.0.0"}});
+        fs::write(app.join("package.json"), serde_json::to_vec(&root)?)?;
+        let lock = serde_json::json!({"name":"app","version":"1.0.0","lockfileVersion":3,
+            "packages":{"":root,"node_modules/fixture":{"version":"1.0.0",
+                "resolved":"https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz",
+                "integrity":integrity,"hasInstallScript":true}}});
+        fs::write(app.join("package-lock.json"), serde_json::to_vec(&lock)?)?;
+        let script = work.path().join("installer.mjs");
+        fs::write(&script, INSTALLER)?;
+        install_offline(
+            &app,
+            &runtime,
+            Path::new("/usr/bin/bwrap"),
+            &archives,
+            &script,
+            None,
+        )?;
+        let installed = app.join("node_modules/fixture");
+        assert_eq!(fs::read(installed.join("package.json"))?, package);
+        assert!(!installed.join("marker").exists());
+        Ok(())
+    }
+}

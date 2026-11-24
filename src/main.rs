@@ -36,6 +36,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Verify connectivity to a Supply Core confidential guest.
+    Enclave {
+        #[command(subcommand)]
+        command: supply_core::application::enclave::EnclaveCommand,
+    },
     Serve {
         #[arg(long, default_value = "0.0.0.0:4873")]
         addr: SocketAddr,
@@ -311,6 +316,9 @@ fn require_local_operator_mode(_path: &Path) -> Result<()> {
 async fn main() -> Result<()> {
     let Cli { command, ledger_db } = Cli::parse();
     match command {
+        Command::Enclave { command } => {
+            tokio::task::spawn_blocking(move || command.run()).await??
+        }
         Command::Serve {
             addr,
             service_name,
