@@ -234,6 +234,9 @@ guest. A failed or interrupted submission is never retried automatically.
 
 ## Verify, measure, and recover
 
+See the [acceptance record](acceptance.md) for observed platform checks and
+local baseline measurements.
+
 On the reference AMD host, run probe, call, command, and app smoke tests.
 Exercise a rejected cross-group batch, modified release and guest identity,
 output limit, runtime deadline, and client disconnect. Confirm the launcher

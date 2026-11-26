@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import threading
 import time
 
 
@@ -18,18 +19,35 @@ def measure(argv, count, warmup, timeout):
     values = []
     for index in range(count + warmup):
         start = time.perf_counter_ns()
-        completed = subprocess.run(
+        with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-        if completed.returncode:
-            raise RuntimeError(f"benchmark iteration {index + 1} exited with {completed.returncode}")
+        ) as process:
+            timed_out = threading.Event()
+
+            def expire():
+                if process.poll() is None:
+                    timed_out.set()
+                    process.kill()
+
+            # Popen.wait(timeout=...) polls with exponential backoff on POSIX,
+            # which can dominate the time of a short-lived command.
+            deadline = threading.Timer(timeout, expire)
+            deadline.start()
+            try:
+                exit_code = process.wait()
+                elapsed_ms = (time.perf_counter_ns() - start) / 1_000_000
+            finally:
+                deadline.cancel()
+                deadline.join()
+            if timed_out.is_set():
+                raise subprocess.TimeoutExpired(argv, timeout)
+        if exit_code:
+            raise RuntimeError(f"benchmark iteration {index + 1} exited with {exit_code}")
         if index >= warmup:
-            values.append((time.perf_counter_ns() - start) / 1_000_000)
+            values.append(elapsed_ms)
     return {"samples": len(values), "p50_ms": percentile(values, 0.50),
             "p95_ms": percentile(values, 0.95)}
 
