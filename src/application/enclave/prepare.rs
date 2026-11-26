@@ -627,12 +627,11 @@ mod tests {
         let archive = tar.into_inner()?.finish()?;
         let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(&archive)));
         fs::write(archives.join("fixture.tgz"), archive)?;
-        let root =
-            serde_json::json!({"name":"app","version":"1.0.0","dependencies":{"fixture":"1.0.0"}});
+        let root = serde_json::json!({"name":"app","version":"1.0.0","dependencies":{"supply-core-containment-canary":"1.0.0"}});
         fs::write(app.join("package.json"), serde_json::to_vec(&root)?)?;
         let lock = serde_json::json!({"name":"app","version":"1.0.0","lockfileVersion":3,
-            "packages":{"":root,"node_modules/fixture":{"version":"1.0.0",
-                "resolved":"https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz",
+            "packages":{"":root,"node_modules/supply-core-containment-canary":{"version":"1.0.0",
+                "resolved":"https://registry.npmjs.org/supply-core-containment-canary/-/supply-core-containment-canary-1.0.0.tgz",
                 "integrity":integrity,"hasInstallScript":true}}});
         fs::write(app.join("package-lock.json"), serde_json::to_vec(&lock)?)?;
         let script = work.path().join("installer.mjs");
@@ -645,9 +644,9 @@ mod tests {
             &script,
             None,
         )?;
-        let installed = app.join("node_modules/fixture");
+        let installed = app.join("node_modules/supply-core-containment-canary");
         assert_eq!(fs::read(installed.join("package.json"))?, package);
-        assert!(!installed.join("marker").exists());
+        assert!(!installed.join("install-marker.txt").exists());
         Ok(())
     }
 }

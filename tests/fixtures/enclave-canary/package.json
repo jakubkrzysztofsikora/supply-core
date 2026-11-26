@@ -1,0 +1,9 @@
+{
+  "name": "supply-core-containment-canary",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.cjs",
+  "scripts": {
+    "install": "node install.cjs"
+  }
+}

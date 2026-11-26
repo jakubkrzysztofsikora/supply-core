@@ -683,10 +683,15 @@ mod tests {
 #[cfg(test)]
 mod node_tests {
     use super::*;
+    use serde_json::{json, Value};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    const PRISTINE: &[u8] = b"synthetic original\n";
+    const MARKER: &[u8] = b"containment canary ran\n";
 
     #[test]
     #[ignore = "requires SUPPLY_TEST_NODE and a working Bubblewrap sandbox"]
-    fn node_adapter_runs_with_a_separate_result_channel() -> Result<()> {
+    fn node_package_is_contained_by_worker_boundary() -> Result<()> {
         let node = std::env::var_os("SUPPLY_TEST_NODE").context("set SUPPLY_TEST_NODE")?;
         let work = tempfile::tempdir()?;
         let runtime = work.path().join("runtime");
@@ -697,36 +702,88 @@ mod node_tests {
                 std::os::unix::fs::symlink(source, runtime.join(path))?;
             }
         }
-        let wrapper = work.path().join("call.mjs");
-        let adapter = work.path().join("adapter.mjs");
-        let result = work.path().join("result");
-        fs::write(&wrapper, CALL_ADAPTER)?;
+        let app = work.path().join("app");
+        let package = app.join("node_modules/supply-core-containment-canary");
+        fs::create_dir_all(&package)?;
         fs::write(
-            &adapter,
+            package.join("package.json"),
+            include_bytes!("../../../tests/fixtures/enclave-canary/package.json"),
+        )?;
+        fs::write(
+            package.join("index.cjs"),
+            include_bytes!("../../../tests/fixtures/enclave-canary/index.cjs"),
+        )?;
+        fs::write(
+            app.join("adapter.mjs"),
             r#"
-import fs from 'node:fs';
-export async function normalize(text) {
+import canary from 'supply-core-containment-canary';
+export async function probe(args) {
   process.stdout.write('raw package log');
   console.log('diagnostic');
-  return {text: text.trim(), uid: process.getuid(), workVisible: fs.existsSync('/work')};
+  return {...await canary.probe(args), uid: process.getuid()};
 }
 "#,
         )?;
-        fs::write(&result, b"")?;
-        fs::set_permissions(&result, fs::Permissions::from_mode(0o666))?;
+
+        // The control runs the same package with disposable files and a private local listener.
+        let outside = work.path().join("outside.txt");
+        let readonly = work.path().join("readonly.txt");
+        let scratch = work.path().join("scratch");
+        fs::create_dir(&scratch)?;
+        let scratch_marker = scratch.join("marker.txt");
+        fs::write(&outside, PRISTINE)?;
+        fs::write(&readonly, PRISTINE)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let args =
+            json!({"outside":outside, "readonly":readonly, "scratch":scratch_marker, "port":port});
+        let control = Command::new(&node)
+            .args(["-e", "require(process.argv[1]).probe(JSON.parse(process.argv[2])).then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error); process.exitCode = 1; })"])
+            .arg(&package)
+            .arg(serde_json::to_string(&args)?)
+            .output()?;
+        ensure!(control.status.success(), "unrestricted canary did not run");
+        let result: Value = serde_json::from_slice(&control.stdout)?;
+        assert_eq!(
+            result,
+            json!({
+                "outsideRead":"ok","outsideWrite":"ok","readonlyRead":"ok",
+                "readonlyWrite":"ok","scratchWrite":"ok","loopbackConnect":"ok"
+            })
+        );
+        assert_eq!(fs::read(&outside)?, MARKER);
+        assert_eq!(fs::read(&readonly)?, MARKER);
+        assert_eq!(fs::read(&scratch_marker)?, MARKER);
+        drop(listener.accept()?);
+
+        fs::write(&outside, PRISTINE)?;
+        fs::write(&readonly, PRISTINE)?;
+        fs::remove_file(&scratch_marker)?;
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o777))?;
+        let wrapper = work.path().join("call.mjs");
+        let result_file = work.path().join("result");
+        fs::write(&wrapper, CALL_ADAPTER)?;
+        fs::write(&result_file, b"")?;
+        fs::set_permissions(&result_file, fs::Permissions::from_mode(0o666))?;
         let mut command = sandbox_command(Path::new("/usr/bin/bwrap"), &runtime)?;
         bind(&mut command, false, Path::new(&node), "/fixture-node");
         bind(&mut command, false, &wrapper, "/call.mjs");
-        bind(&mut command, false, &adapter, "/adapter.mjs");
-        bind(&mut command, true, &result, "/supply-result");
+        bind(&mut command, false, &app, "/app");
+        bind(&mut command, false, &readonly, "/inputs/readonly.txt");
+        bind(&mut command, true, &scratch, "/scratch");
+        bind(&mut command, true, &result_file, "/supply-result");
         command.args([
             "--",
             "/fixture-node",
             "/call.mjs",
-            "/adapter.mjs",
-            "normalize",
+            "/app/adapter.mjs",
+            "probe",
         ]);
-        let input = sealed_input(br#"["  hi  "]"#)?;
+        let input = sealed_input(&serde_json::to_vec(&json!([{
+            "outside": outside,"readonly":"/inputs/readonly.txt",
+            "scratch":"/scratch/marker.txt","port":port
+        }]))?)?;
         let Capture::Exited(exit, stdout, stderr) = collect(
             spawn(command, Stdio::from(input), None)?,
             1024,
@@ -734,15 +791,30 @@ export async function normalize(text) {
             None,
         )?
         else {
-            anyhow::bail!("no Node fixture result");
+            anyhow::bail!("no sandboxed Node result");
         };
-        ensure!(exit.success(), "Node fixture failed");
+        ensure!(exit.success(), "sandboxed Node canary failed");
         assert_eq!(stdout, b"raw package log");
         assert_eq!(stderr, b"diagnostic\n");
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(result)?)?;
-        assert_eq!(
-            value,
-            serde_json::json!({"text":"hi","uid":65534,"workVisible":false})
+        let result: Value = serde_json::from_slice(&fs::read(result_file)?)?;
+        assert_eq!(result["uid"], 65534);
+        assert_eq!(result["outsideRead"], "ENOENT");
+        assert_eq!(result["outsideWrite"], "ENOENT");
+        assert_eq!(result["readonlyRead"], "ok");
+        assert!(matches!(
+            result["readonlyWrite"].as_str(),
+            Some("EROFS" | "EACCES")
+        ));
+        assert_eq!(result["scratchWrite"], "ok");
+        assert!(matches!(
+            result["loopbackConnect"].as_str(),
+            Some("EPERM" | "EACCES")
+        ));
+        assert_eq!(fs::read(outside)?, PRISTINE);
+        assert_eq!(fs::read(readonly)?, PRISTINE);
+        assert_eq!(fs::read(scratch_marker)?, MARKER);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         Ok(())
     }

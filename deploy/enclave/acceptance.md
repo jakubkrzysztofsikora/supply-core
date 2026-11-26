@@ -22,6 +22,27 @@ The virtual Instance type inventory did not advertise SNP or nested
 virtualization controls. The existing verifier is configured for Milan;
 the available Siena server uses AMD's Genoa attestation chain.
 
+## Package containment canary
+
+The [canary npm package](../../tests/fixtures/enclave-canary/package.json)
+uses disposable files and a loopback listener. A direct Node control run
+proved that the package could read and modify both fixture files, write the
+scratch marker, and reach the observer. Before the sandbox run, the test
+restored both files, removed the scratch marker, and drained the listener.
+
+| Canary operation | Worker sandbox result |
+| --- | --- |
+| Read or overwrite a file outside the mounts | Both attempts failed. The observer verified that the file was unchanged. |
+| Read or overwrite a declared read-only input | The read succeeded and the write failed. The observer verified that the input was unchanged. |
+| Write a marker to permitted scratch | The write succeeded and the observer verified the marker. |
+| Connect to the caller-side loopback listener | Socket creation failed and the observer accepted no connection. |
+| Run the npm install hook | The package installed offline and its lifecycle marker was absent. |
+
+The runtime test uses the worker's Bubblewrap launcher, seccomp filter, and
+Node adapter. These checks passed on Linux. The remaining hardware test is
+to run the same package through an attested SEV-SNP guest and observe the
+canaries from the host.
+
 ## Local performance baseline
 
 Measured on the Codex Linux machine with Node 24.22.1 and Bubblewrap 0.12.0.
