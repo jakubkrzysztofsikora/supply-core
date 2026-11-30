@@ -57,7 +57,11 @@ jobs:
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
       # The sandbox fixtures run here. Live registry checks need their own
       # schedule or operator-provided Trivy database.
-      - run: cargo llvm-cov --locked --fail-under-lines 85 --summary-only -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
+      - name: Check hosted coverage
+        run: |
+          coverage="$RUNNER_TEMP/supply-core-coverage.json"
+          cargo llvm-cov --locked --json --summary-only --output-path "$coverage" -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
+          python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 85 --enclave-minimum 40
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
     runs-on: [self-hosted, supply-core-linux]
@@ -70,10 +74,13 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
-      # Sandbox-dependent engine code is unexercised without bubblewrap, so this
-      # lane's floor tracks the no-sandbox baseline (measured 81.96% vs 82.52%
-      # on macOS); the 85% repo floor applies on the hosted-suite job.
-      - run: cargo llvm-cov --locked --fail-under-lines 81 --summary-only
+      # Keep the existing core floor and track the hardware-dependent enclave
+      # component separately. This runner lacks Bubblewrap and SEV-SNP.
+      - name: Check self-hosted coverage
+        run: |
+          coverage="$RUNNER_TEMP/supply-core-coverage.json"
+          cargo llvm-cov --locked --json --summary-only --output-path "$coverage"
+          python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 81 --enclave-minimum 30
   registry-e2e:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, supply-core-linux]
