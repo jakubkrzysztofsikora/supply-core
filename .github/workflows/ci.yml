@@ -38,11 +38,29 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
-      - run: cargo test --locked -- --include-ignored --skip e2e_
+      - name: Set up sandbox fixture tooling
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          node_bin="$(realpath "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")"
+          if [ ! -f "$npm_dir/bin/npm-cli.js" ]; then
+            npm_dir="$(npm root --global)/npm"
+          fi
+          test -x "$node_bin"
+          test -f "$npm_dir/bin/npm-cli.js"
+          echo "SUPPLY_TEST_NODE=$node_bin" >> "$GITHUB_ENV"
+          echo "SUPPLY_TEST_NPM=$npm_dir" >> "$GITHUB_ENV"
+      # The live Docker Hub CVE fixture runs in docker-hub-quarantine-e2e.
+      - run: cargo test --locked -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
-      # --include-ignored keeps the 85% floor calibrated on the full suite
-      # (sandbox tests included); e2e_ npm tests stay schedule-only.
-      - run: cargo llvm-cov --locked --fail-under-lines 85 --summary-only -- --include-ignored --skip e2e_
+      - name: Check hosted coverage
+        run: |
+          coverage="$RUNNER_TEMP/supply-core-coverage.json"
+          cargo llvm-cov --locked --json --summary-only --output-path "$coverage" -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
+          python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 85 --enclave-minimum 40
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
     runs-on: [self-hosted, supply-core-linux]
@@ -55,10 +73,13 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
-      # Sandbox-dependent engine code is unexercised without bubblewrap, so this
-      # lane's floor tracks the no-sandbox baseline (measured 81.96% vs 82.52%
-      # on macOS); the 85% repo floor applies on the hosted-suite job.
-      - run: cargo llvm-cov --locked --fail-under-lines 81 --summary-only
+      # Keep the existing core floor and track the hardware-dependent enclave
+      # component separately. This runner lacks Bubblewrap and SEV-SNP.
+      - name: Check self-hosted coverage
+        run: |
+          coverage="$RUNNER_TEMP/supply-core-coverage.json"
+          cargo llvm-cov --locked --json --summary-only --output-path "$coverage"
+          python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 81 --enclave-minimum 30
   registry-e2e:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, supply-core-linux]
@@ -70,3 +91,35 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --locked --test e2e_npm -- --ignored --test-threads=1
+  docker-hub-quarantine-e2e:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.HOSTED_SUITE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: stable
+      - name: Set up Bubblewrap
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+      - name: Provision the pinned Trivy binary and fresh databases
+        run: |
+          trivy_image="$(awk '$1 == "FROM" && $3 == "AS" && $4 == "trivy" { print $2 }' Dockerfile)"
+          [[ "$trivy_image" =~ ^ghcr\.io/aquasecurity/trivy:[^@]+@sha256:[a-f0-9]{64}$ ]]
+          container="$(docker create --entrypoint /usr/local/bin/trivy "$trivy_image")"
+          trap 'docker rm "$container" >/dev/null' EXIT
+          # Bubblewrap uses /tmp for scan scratch. Stage the executable outside it.
+          trivy_dir="$(mktemp -d "${GITHUB_WORKSPACE%/*}/supply-trivy.XXXXXX")"
+          trivy_bin="$trivy_dir/trivy"
+          trivy_cache="$RUNNER_TEMP/trivy-cache"
+          docker cp "$container:/usr/local/bin/trivy" "$trivy_bin"
+          "$trivy_bin" --cache-dir "$trivy_cache" image --no-progress --download-db-only --db-repository ghcr.io/aquasecurity/trivy-db:2
+          "$trivy_bin" --cache-dir "$trivy_cache" image --no-progress --download-java-db-only --java-db-repository ghcr.io/aquasecurity/trivy-java-db:1
+          echo "TRIVY_BIN=$trivy_bin" >> "$GITHUB_ENV"
+          echo "TRIVY_CACHE_DIR=$trivy_cache" >> "$GITHUB_ENV"
+      - name: Verify a vulnerable Docker Hub image stays quarantined
+        run: cargo test --locked --lib adapters::docker_mirror::tests::docker_hub_cve_keeps_image_quarantined -- --ignored --exact --test-threads=1

@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/sbin
+mount -t devtmpfs -o nosuid devtmpfs /dev
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+
+i=0
+while [ ! -b /dev/vda ] || [ ! -c /dev/sev-guest ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || exit 1
+    sleep 0.1
+done
+
+# Generated into the measured initramfs from the verified root image.
+. /etc/supply-enclave-root
+veritysetup verify /dev/vda /dev/vda "$ROOT_HASH" \
+    --no-superblock --hash=sha256 --data-block-size=4096 --hash-block-size=4096 \
+    --salt="$SALT" --data-blocks="$DATA_BLOCKS" --hash-offset="$HASH_OFFSET"
+veritysetup open /dev/vda supply-root /dev/vda "$ROOT_HASH" \
+    --no-superblock --hash=sha256 --data-block-size=4096 --hash-block-size=4096 \
+    --salt="$SALT" --data-blocks="$DATA_BLOCKS" --hash-offset="$HASH_OFFSET"
+mount -t squashfs -o ro,nosuid,nodev /dev/mapper/supply-root /sysroot
+if [ -f /sysroot/policy.json ]; then
+    mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
+    mount -t tmpfs -o size=12m,nosuid,nodev,noexec,mode=0700 tmpfs /work
+else
+    mount -t tmpfs -o size=1m,nosuid,nodev,noexec,mode=0700 tmpfs /work
+fi
+
+# Bubblewrap pivots its root. Switch away from the kernel's initial rootfs first.
+mount -t tmpfs -o size=8m,nosuid,nodev,mode=0755 tmpfs /supervisor
+/bin/busybox mkdir /supervisor/bin /supervisor/tmp
+/bin/busybox chmod 1777 /supervisor/tmp
+/bin/busybox cp /bin/busybox /supervisor/bin/busybox
+/bin/busybox ln -s busybox /supervisor/bin/sh
+/bin/busybox cat > /supervisor/init-guest <<'SCRIPT'
+#!/bin/sh
+set -eu
+/sysroot/supply-enclave-guest "$1"
+# Keep PID 1 alive until the relay drains TLS and tears down the VM.
+while :; do /bin/busybox sleep 60; done
+SCRIPT
+for point in dev proc sys sysroot work; do
+    /bin/busybox mkdir "/supervisor/$point"
+    mount --move "/$point" "/supervisor/$point"
+done
+exec /bin/busybox switch_root /supervisor /bin/sh /init-guest "$ROOT_HASH"

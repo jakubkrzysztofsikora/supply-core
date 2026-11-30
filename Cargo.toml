@@ -2,6 +2,7 @@
 name = "supply-core"
 version = "0.5.1"
 edition = "2021"
+default-run = "supply-core"
 
 [dependencies]
 anyhow = "1"
@@ -16,6 +17,11 @@ libc = "0.2"
 http = "1"
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking", "gzip"], default-features = false }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sev = { version = "7.1", default-features = false, features = ["snp", "crypto_nossl"] }
+x509-cert = "0.2"
+der = "0.7"
 semver = { version = "1", features = ["serde"] }
 node-semver = "2.2"
 pep440_rs = "0.7"
@@ -41,6 +47,10 @@ zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate
 
 [target.'cfg(target_os = "macos")'.dependencies]
 reqwest = { version = "0.12", features = ["rustls-tls-native-roots"], default-features = false }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rcgen = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 sigstore-merkle = "0.16"
