@@ -38,11 +38,26 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
-      - run: cargo test --locked -- --include-ignored --skip e2e_
+      - name: Set up sandbox fixture tooling
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          node_bin="$(realpath "$(command -v node)")"
+          npm_dir="$(dirname "$(dirname "$(realpath "$(command -v npm)")")")"
+          if [ ! -f "$npm_dir/bin/npm-cli.js" ]; then
+            npm_dir="$(npm root --global)/npm"
+          fi
+          test -x "$node_bin"
+          test -f "$npm_dir/bin/npm-cli.js"
+          echo "SUPPLY_TEST_NODE=$node_bin" >> "$GITHUB_ENV"
+          echo "SUPPLY_TEST_NPM=$npm_dir" >> "$GITHUB_ENV"
+      - run: cargo test --locked -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
-      # --include-ignored keeps the 85% floor calibrated on the full suite
-      # (sandbox tests included); e2e_ npm tests stay schedule-only.
-      - run: cargo llvm-cov --locked --fail-under-lines 85 --summary-only -- --include-ignored --skip e2e_
+      # The sandbox fixtures run here. Live registry checks need their own
+      # schedule or operator-provided Trivy database.
+      - run: cargo llvm-cov --locked --fail-under-lines 85 --summary-only -- --include-ignored --skip e2e_ --skip docker_hub_cve_keeps_image_quarantined
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
     runs-on: [self-hosted, supply-core-linux]
