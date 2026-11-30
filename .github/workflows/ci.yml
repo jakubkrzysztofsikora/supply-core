@@ -112,7 +112,9 @@ jobs:
           [[ "$trivy_image" =~ ^ghcr\.io/aquasecurity/trivy:[^@]+@sha256:[a-f0-9]{64}$ ]]
           container="$(docker create --entrypoint /usr/local/bin/trivy "$trivy_image")"
           trap 'docker rm "$container" >/dev/null' EXIT
-          trivy_bin="$RUNNER_TEMP/trivy"
+          # Bubblewrap uses /tmp for scan scratch. Stage the executable outside it.
+          trivy_dir="$(mktemp -d "${GITHUB_WORKSPACE%/*}/supply-trivy.XXXXXX")"
+          trivy_bin="$trivy_dir/trivy"
           trivy_cache="$RUNNER_TEMP/trivy-cache"
           docker cp "$container:/usr/local/bin/trivy" "$trivy_bin"
           "$trivy_bin" --cache-dir "$trivy_cache" image --no-progress --download-db-only --db-repository ghcr.io/aquasecurity/trivy-db:2
