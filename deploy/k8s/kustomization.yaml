@@ -5,6 +5,9 @@ namespace: supply-core
 
 resources:
   - namespace.yaml
+  - docker-mirror-pv.yaml
+  - docker-mirror-pvc.yaml
   - pvc.yaml
   - ts-funnel.yaml
+  - cato-root-ca.yaml
   - deployment.yaml

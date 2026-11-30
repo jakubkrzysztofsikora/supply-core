@@ -310,6 +310,7 @@ server over the compose network. Captures land in `radar/data/`. Without the
 - Pre-built binary download: `curl -sSL https://supply-core.example.com/api/v1/download/supply-core-linux-x86_64 -o supply-core` (falls back to a redirect to GitHub Releases when the artifact cache is empty)
 - Remote pipeline scan: set `SUPPLY_AUTH_TOKEN` on the server and include a matching bearer token in scan requests.
 - **Server state**: `GET /api/v1/health` returns `status`, `service`, `version`, `features`, `artifacts_dir_configured`, `auth_configured`, and `tailnet` when configured. `GET /api/v1/version` returns `version`, `service`, `repository`, `download_base`, and downloadable `artifacts`.
+- **TLS-inspecting networks:** The Kubernetes Tailscale sidecar trusts the public Cato root in `deploy/k8s/cato-root-ca.yaml` in addition to the image's standard roots. The application container's trust store is unchanged. Rotate the ConfigMap and its deployment reference together when the approved root changes.
 - **Status card**: `GET /api/v1/status/card.svg` renders quarantine, confirmed CVEs, suspected scan findings, and incomplete scans. `GET /api/v1/status` returns service metadata, quarantine data, and optional scan details. Both GET endpoints are public and read-only; the SVG card caches for 5 minutes. `/health`, `/api/v1/health`, `/api/v1/status`, `/api/v1/status/card.svg`, and `/api/v1/version` send `Access-Control-Allow-Origin: *` for `GET`, so other sites can read them from the browser. Write and scan endpoints send no CORS headers.
 - **Status publishing**: the daily capture publishes package/version results, quarantine records, and sanitized scan details. Incomplete records cap at 1,000, with omitted count reported. No repository paths, file contents, raw scanner errors, or arbitrary tool output leave the publisher. Store publisher settings outside the repository at `~/.config/supply-core/status-publisher.env`:
 
@@ -319,6 +320,7 @@ server over the compose network. Captures land in `radar/data/`. Without the
   ```
 
   Each dashboard response shows the latest successful published capture, not a registry-wide real-time feed.
+  The dashboard marks captures older than 36 hours as stale and reports missing snapshot counts as unknown. Capture ages update once per minute while the page remains open. Service health and snapshot freshness are shown separately.
 
   `PUT /api/v1/status/quarantine` requires `Authorization: Bearer <SUPPLY_AUTH_TOKEN>` and accepts a JSON snapshot. `captured_at` must be RFC 3339; `packages` is required. `confirmed`, `suspected`, `scan_incomplete`, and `scan_incomplete_truncated` default to empty arrays or zero. The new `scan` object is optional, so older uploads remain valid. The publisher sends `scan.captured_at`, `candidate_count`, sanitized `scanned` rows, and `error_count` only. A valid upload returns `204 No Content`; invalid data returns `400`, invalid credentials return `401`, and missing auth or storage configuration returns `503`:
 
@@ -354,7 +356,7 @@ server over the compose network. Captures land in `radar/data/`. Without the
   {
     "generated_at": "2026-11-15T08:32:00Z",
     "service": "supply-core",
-    "version": "0.4.8",
+    "version": "0.5.1",
     "health": {"status": "ok"},
     "quarantine": {
       "enabled": true,
@@ -406,12 +408,44 @@ server over the compose network. Captures land in `radar/data/`. Without the
 
   Existing `quarantine` rows retain these fields: `packages[]` has `name`, `version`, non-negative `age_days`, and `status` (`Block` or `Fallback`); `confirmed[]` has `name`, `version`, `advisory`, and `severity`; `suspected[]` has `name`, `version`, integer `score` from 0 through 10, and `rules`; `scan_incomplete[]` has `name`, `version`, and verdict `scan_incomplete`. `scan_incomplete_truncated` counts omitted incomplete rows. Upload limits are 5,000 packages; 1,000 confirmed, suspected, or incomplete rows; and 16 rules per suspected row, with each rule capped at 120 bytes. Confirmed advisory and severity strings cap at 256 and 32 bytes.
 
+### Detonation evidence replay
+
+Replay API publishes only signed, revalidated public projections. It never serves private raw evidence. Automatic redaction can miss unknown secrets. Existing `/api/v1/status` remains unchanged.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/detonations?limit=50&cursor=<opaque>` | List sealed runs, newest first. |
+| GET | `/api/v1/detonations/{run_id}` | Read run metadata, counts, provenance, and coverage. |
+| GET | `/api/v1/detonations/{run_id}/events?after_seq=0&limit=50` | Read ordered public events and loss markers. |
+| GET | `/api/v1/detonations/{run_id}/logs?stream=stdout&after=0&limit=65536` | Read redacted output bytes and markers. `limit` counts bytes; it defaults to 65536 and caps at 1048576. Use `stderr` for stderr. |
+| PUT | `/api/v1/detonations/{run_id}` | Upload one signed public bundle. |
+
+Pages default to 50 records and cap at 100. Run IDs use 32 lowercase hexadecimal characters. Responses use `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Uploads return `201` when sealed, `202` when pending version review, `200` for an identical sealed retry, and `409` for conflicting bytes.
+
+Set `SUPPLY_DETONATION_ROUTES_ENABLED=1` to enable routes. This switch applies per request. Set `SUPPLY_DETONATION_PUBLIC_STORE` to a private mode-0700 directory. Set `SUPPLY_DETONATION_INGEST_TOKEN_FILE` to a file containing the publisher bearer token. Set `SUPPLY_DETONATION_INGEST_KEYS_FILE` to a private JSON file with `{"keys":[{"key_id":"publisher-1","key_hex":"<64-128 lowercase hex characters>"}]}` entries. Server keys must contain 32–64 decoded bytes.
+
+Producing sealed runs: the sandbox harness that executes detonations writes runs with the `EvidenceStore` API (`supply_core::adapters::storage::detonation::EvidenceStore::new` → `begin_run_with_metadata` → event recording → `seal`). `EvidenceStore` is a library contract only; this repository ships no producer CLI. The harness must run in a bubblewrap sandbox with the private evidence directory in mode 0700, and it must embed the same `REDACTION_POLICY_VERSION` the server enforces — a policy mismatch files the projection in the server's pending review area instead of the public store.
+
+Store publisher HMAC credentials as `publisher-hmac-key.json` inside the private evidence directory, using `{"key_id":"publisher-1","key_hex":"<64-128 lowercase hex characters>"}`. Publish sealed projections explicitly (binary `supply-core`; the container image also exposes it as `supply`):
+
+```bash
+supply-core publish-detonation --pending \
+  --public-url https://supply-core.example.com \
+  --ingest-token-file ~/.config/supply-core/detonation-token \
+  --evidence-dir /var/lib/supply-core/evidence
+```
+
+The publisher follows no redirects and requires HTTPS outside loopback. It streams acknowledgements with a 4 KiB limit. HTTP `202` keeps bundles for retry. A sealed acknowledgement must match the run ID and bundle digest. A `409` response or mismatched sealed digest records an endpoint-scoped conflict marker, retains pending bytes, and prevents repeat uploads until the bundle changes. Matching receipts prevent repeat uploads to that endpoint while allowing publication elsewhere. After correcting server state, remove the matching `.conflict` marker from `.detonation-pending` to retry; removing a stale `.bundle` regenerates it from sealed evidence.
+
 **Deploy to Kubernetes:**
 ```bash
 # Create the runtime secrets first (Tailscale sidecar auth key + server token):
 kubectl create namespace supply-core
 kubectl -n supply-core create secret generic ts-sidecar-auth --from-literal=TS_AUTHKEY=<tailscale-auth-key>
 kubectl -n supply-core create secret generic supply-core-auth --from-literal=SUPPLY_AUTH_TOKEN=<long-random-token>
+kubectl -n supply-core create secret generic supply-core-detonation-ingest \
+  --from-literal=detonation-ingest-token=<long-random-ingest-token> \
+  --from-file=detonation-ingest-keys.json=<server-keys.json>
 # The manifests match the official homelab: storageClassName nfs-studio and a
 # nodeSelector/toleration for k3s-node-1. Adjust both, plus sizing, for your cluster.
 kubectl apply -k deploy/k8s
@@ -470,11 +504,21 @@ rejected because another scan is busy leaves existing aliases unchanged.
 
 The mirror accepts up to 8 GiB of content per image graph. The cache stores up
 to 20 GiB of image content and evicts the oldest scans as needed. Reserve
-additional space for databases, scan scratch, and incoming content. For a native installation run the server as an unprivileged Linux user
+additional space for databases, scan scratch, and incoming content.
+Starting a first scan of a never-cached image is rate limited to 4 images per
+client per hour. Direct connections use the socket peer address; requests
+proxied from a loopback peer (for example the Tailscale Funnel sidecar) use
+the last `X-Forwarded-For` entry, which that proxy sets. Requests without a
+usable client identity are exempt, so local probes keep working.
+For a native installation run the server as an unprivileged Linux user
 with Trivy, Bubblewrap, and unprivileged user namespaces available. The Compose
 configuration permits Bubblewrap to create its isolated scanner namespaces.
 If running the image directly, use `--init` and the Compose security options
 or a seccomp profile that permits the required namespace and mount operations.
+
+The official Kubernetes deployment uses a retained 40Gi hostPath volume pinned
+to `k3s-node-1`. Move its data before replacing that node; an empty volume
+restarts first-seen quarantine windows.
 
 Public Docker Hub pulls are supported, with Docker schema 2 and OCI images and
 indexes. The mirror supports pull by tag and digest, manifest and blob HEAD,
@@ -711,6 +755,9 @@ cargo test -- --ignored
 ```
 
 CI checks formatting, tests, Clippy, and maintains an 85% library line-coverage floor via `cargo-llvm-cov`.
+
+The self-hosted Linux runner installs Rust into a job-local `RUSTUP_HOME` under
+`RUNNER_TEMP`, so toolchain updates work in disposable containers.
 
 ---
 

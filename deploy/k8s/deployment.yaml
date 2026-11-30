@@ -22,20 +22,51 @@ spec:
         operator: Equal
         value: worker
         effect: NoExecute
+      initContainers:
+      - name: docker-mirror-volume-owner
+        image: ghcr.io/jakubkrzysztofsikora/supply-core:v0.5.1@sha256:14d4b23b43b1546665c4a948fc66d6671d711739f1862b8ae452fb3cc4d2c9d5
+        imagePullPolicy: IfNotPresent
+        # Secret projections are root-owned symlinks (unreadable by the app's
+        # regular-file reader); copy them into a private emptyDir as real
+        # owner-readable files.
+        # /app/artifacts/detonations is pre-created on the Studio NFS server as
+        # 0700 owned by uid 501. Pod root is NFS-squashed and cannot chown or
+        # chmod that directory, so the init container must not touch it; the
+        # app (uid 501) opens it directly.
+        command: ["sh", "-ec", "mkdir -p /run/detonation-secrets && cp -L /app/secrets-src/detonation-ingest-token /app/secrets-src/detonation-ingest-keys.json /run/detonation-secrets/ && chown 501:501 /app/docker-mirror /run/detonation-secrets /run/detonation-secrets/detonation-ingest-token /run/detonation-secrets/detonation-ingest-keys.json && chmod 700 /app/docker-mirror /run/detonation-secrets && chmod 600 /run/detonation-secrets/detonation-ingest-token /run/detonation-secrets/detonation-ingest-keys.json"]
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+        volumeMounts:
+        - name: docker-mirror
+          mountPath: /app/docker-mirror
+        - name: artifacts
+          mountPath: /app/artifacts
+        - name: detonation-ingest
+          mountPath: /app/secrets-src
+          readOnly: true
+        - name: detonation-runtime
+          mountPath: /run/detonation-secrets
       containers:
       - name: app
-        image: ghcr.io/jakubkrzysztofsikora/supply-core:v0.4.8
-        imagePullPolicy: Always
+        image: ghcr.io/jakubkrzysztofsikora/supply-core:v0.5.1@sha256:14d4b23b43b1546665c4a948fc66d6671d711739f1862b8ae452fb3cc4d2c9d5
+        # Nodes have no ghcr egress; image is imported into containerd per release.
+        imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 4873
           name: http
         env:
-        # The official server publishes package quarantine status only. The
-        # pull-through mirror is opt-in here: it needs its own volume, a
-        # Trivy-sized memory limit, and Docker Hub credentials for useful
-        # rate limits. Compose and self-hosted installs keep the default.
+        # Public Hub pulls use anonymous Docker Hub rate limits.
         - name: SUPPLY_DOCKER_MIRROR_ENABLED
-          value: "false"
+          value: "true"
+        - name: SUPPLY_DETONATION_ROUTES_ENABLED
+          value: "1"
+        - name: SUPPLY_DETONATION_PUBLIC_STORE
+          value: "/app/artifacts/detonations"
+        - name: SUPPLY_DETONATION_INGEST_TOKEN_FILE
+          value: "/run/detonation-secrets/detonation-ingest-token"
+        - name: SUPPLY_DETONATION_INGEST_KEYS_FILE
+          value: "/run/detonation-secrets/detonation-ingest-keys.json"
         - name: SUPPLY_SERVICE_NAME
           value: "supply-core-official"
         - name: SUPPLY_ARTIFACTS_DIR
@@ -51,15 +82,30 @@ spec:
           value: "4873"
         - name: HOST
           value: "127.0.0.1"
+        securityContext:
+          runAsNonRoot: true
+          # uid/gid 501 = the NFS export owner on the Studio: the detonation
+          # store must be mode 0700, and root-squash maps pod root to 501, so
+          # ownership has to be 501 end to end.
+          runAsUser: 501
+          runAsGroup: 501
+          seccompProfile:
+            type: RuntimeDefault
         volumeMounts:
+        - name: docker-mirror
+          mountPath: /app/docker-mirror
         - name: artifacts
           mountPath: /app/artifacts
+        - name: detonation-runtime
+          mountPath: /run/detonation-secrets
+          readOnly: true
         resources:
           requests:
-            cpu: 25m
-            memory: 64Mi
+            cpu: 250m
+            memory: 512Mi
           limits:
-            memory: 256Mi
+            cpu: "2"
+            memory: 1Gi
         readinessProbe:
           httpGet:
             path: /health
@@ -84,6 +130,8 @@ spec:
       - name: ts-funnel
         image: tailscale/tailscale@sha256:8c42c4574ab066384fcb72f69e086a2ff1dd3652eb6f56856cee34bcf0d2f680
         env:
+        - name: SSL_CERT_DIR
+          value: "/etc/ssl/certs:/run/cato-ca"
         - name: TS_AUTHKEY
           valueFrom:
             secretKeyRef:
@@ -100,6 +148,9 @@ spec:
         - name: TS_KUBE_SECRET
           value: ""
         volumeMounts:
+        - name: cato-ca
+          mountPath: /run/cato-ca
+          readOnly: true
         - name: config
           mountPath: /config
           readOnly: true
@@ -115,6 +166,19 @@ spec:
       - name: artifacts
         persistentVolumeClaim:
           claimName: supply-core-artifacts
+      - name: docker-mirror
+        persistentVolumeClaim:
+          claimName: supply-core-docker-mirror
+      - name: detonation-ingest
+        secret:
+          secretName: supply-core-detonation-ingest
+          defaultMode: 0400
+      - name: detonation-runtime
+        emptyDir:
+          medium: Memory
+      - name: cato-ca
+        configMap:
+          name: supply-core-cato-ca-03cb0160
       - name: config
         configMap:
           name: ts-funnel-config
