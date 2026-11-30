@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -262,7 +262,7 @@ fn invoke(options: JobOptions, steps: Vec<wire::Step>, call: bool) -> Result<()>
         release_descriptor: String::new(),
         release_signature: String::new(),
         request_id: hex::encode(id),
-        expires_at_ms: 0,
+        timeout_ms: permissions.limits.timeout_ms,
         inputs: inputs(&options.manifest, &permissions.inputs)?,
         steps,
     };
@@ -276,7 +276,6 @@ fn invoke(options: JobOptions, steps: Vec<wire::Step>, call: bool) -> Result<()>
     request.release = session.release_sha256;
     request.release_descriptor = wire::encode(&session.release_bytes);
     request.release_signature = wire::encode(&session.signature);
-    request.expires_at_ms = wire::now_ms()? + permissions.limits.timeout_ms + 5_000;
     let bytes = serde_json::to_vec(&request)?;
     ensure!(
         bytes.len() <= policy::MAX_WIRE,
@@ -365,11 +364,37 @@ fn validate_capture(steps: Vec<wire::Completed>, cap: usize, call: bool) -> Resu
 }
 
 fn display(captured: Capture) -> Result<()> {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let stdout_terminal = stdout.is_terminal();
+    let stderr_terminal = stderr.is_terminal();
+    let mut stdout_writer = stdout.lock();
+    let mut stderr_writer = stderr.lock();
     for (stdout, stderr) in captured {
-        io::stdout().write_all(&stdout)?;
-        io::stderr().write_all(&stderr)?;
+        write_display(&mut stdout_writer, &stdout, stdout_terminal)?;
+        write_display(&mut stderr_writer, &stderr, stderr_terminal)?;
     }
     Ok(())
+}
+
+fn write_display(writer: &mut impl Write, bytes: &[u8], terminal: bool) -> io::Result<()> {
+    if !terminal {
+        return writer.write_all(bytes);
+    }
+    let mut safe = String::with_capacity(bytes.len());
+    for character in String::from_utf8_lossy(bytes).chars() {
+        match character {
+            '\n' | '\t' => safe.push(character),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => safe.extend(character.escape_unicode()),
+            character if character.is_control() => safe.extend(character.escape_default()),
+            character => safe.push(character),
+        }
+    }
+    writer.write_all(safe.as_bytes())
 }
 
 fn inputs(manifest: &Path, declared: &[String]) -> Result<BTreeMap<String, String>> {
@@ -510,6 +535,21 @@ pub(crate) fn rename_directory(_source: &Path, _target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_output_escapes_controls_and_redirected_output_preserves_bytes() -> Result<()> {
+        let output = b"caf\xc3\xa9\n\t\r\x1b\x07\x7f\xc2\x9b\xe2\x80\xae\xff";
+        let mut terminal = Vec::new();
+        write_display(&mut terminal, output, true)?;
+        assert_eq!(
+            String::from_utf8(terminal)?,
+            "café\n\t\\r\\u{1b}\\u{7}\\u{7f}\\u{9b}\\u{202e}�"
+        );
+        let mut redirected = Vec::new();
+        write_display(&mut redirected, output, false)?;
+        assert_eq!(redirected, output);
+        Ok(())
+    }
 
     #[test]
     fn output_is_published_atomically_and_never_replaces_an_existing_directory() -> Result<()> {

@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const JOB: &[u8; 4] = b"JOB1";
+pub const JOB: &[u8; 4] = b"JOB2";
 pub const PROBE: &[u8; 4] = b"GET1";
 pub const PROBE_POLICY: &[u8] = b"supply-core health probe v1";
 
@@ -17,7 +17,7 @@ pub struct Request {
     pub release_descriptor: String,
     pub release_signature: String,
     pub request_id: String,
-    pub expires_at_ms: u64,
+    pub timeout_ms: u64,
     pub inputs: BTreeMap<String, String>,
     pub steps: Vec<Step>,
 }
@@ -94,6 +94,10 @@ pub fn validate_request(request: &Request, group: &Group) -> Result<BTreeMap<Str
     super::digest::<32>(&request.release)?;
     super::digest::<16>(&request.request_id)?;
     ensure!(
+        (1..=group.permissions.limits.timeout_ms).contains(&request.timeout_ms),
+        "execution timeout is outside the group limit"
+    );
+    ensure!(
         (1..=8).contains(&request.steps.len()),
         "invalid batch length"
     );
@@ -162,17 +166,54 @@ pub fn decode_files(
 
 pub fn auth_message(binding: &[u8; 64], request: &[u8]) -> Vec<u8> {
     [
-        b"supply-core enclave job authentication v1\0".as_slice(),
+        b"supply-core enclave job authentication v2\0".as_slice(),
         binding,
         &Sha256::digest(request),
     ]
     .concat()
 }
 
-pub fn now_ms() -> Result<u64> {
-    Ok(u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis(),
-    )?)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_job_timeout_must_fit_the_group_budget() -> Result<()> {
+        let group: Group = serde_json::from_value(serde_json::json!({
+            "project": "demo",
+            "client_public_key": "0".repeat(64),
+            "release_public_key": "0".repeat(64),
+            "group": "demo",
+            "shared": false,
+            "permissions": {
+                "runtime_sha256": "0".repeat(64),
+                "limits": {"memory_mib": 64, "processes": 8, "timeout_ms": 1000,
+                           "output_bytes": 4096, "scratch_mib": 16}
+            },
+            "targets": {"demo": {"kind": "command", "executable": "/usr/bin/demo"}}
+        }))?;
+        let mut request = Request {
+            release: "0".repeat(64),
+            release_descriptor: String::new(),
+            release_signature: String::new(),
+            request_id: "0".repeat(32),
+            timeout_ms: 1,
+            inputs: BTreeMap::new(),
+            steps: vec![Step::Run {
+                target: "demo".into(),
+                argv: Vec::new(),
+                stdin: String::new(),
+            }],
+        };
+        for timeout in [1, 1000] {
+            request.timeout_ms = timeout;
+            let received = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
+            validate_request(&received, &group)?;
+        }
+        for timeout in [0, 1001] {
+            request.timeout_ms = timeout;
+            assert!(validate_request(&request, &group).is_err());
+        }
+        Ok(())
+    }
 }

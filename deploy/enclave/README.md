@@ -190,6 +190,7 @@ identity and the actual installed tree.
 Pass `--group-policy ./workload-image/policy.json` to the release descriptor
 generator, sign the new release, and launch the workload image with
 `supply-enclave-host`. Each connection consumes a fresh guest.
+Rebuild the client and guest together for the JOB2 workload protocol.
 
 ## Use commands, apps, and library calls
 
@@ -224,6 +225,9 @@ the guest exits. Declare individual portable relative filenames. Avoid
 case-equivalent names and Windows device names. The output directory must
 be new and have an existing parent. The client publishes only declared
 regular files after the entire successful response is validated.
+The CLI escapes control characters in workload output when writing to a
+terminal. Redirected stdout and stderr preserve the original bytes, which
+downstream programs should treat as untrusted data.
 
 To batch, explicitly assign the same `group` to each target and make their
 permission tables identical. Pass a JSON array such as
@@ -231,6 +235,9 @@ permission tables identical. Pass a JSON array such as
 to `supply-core enclave batch "${connection[@]}" --client-key ./client.seed steps.json`.
 A batch shares scratch, stops on the first failed step, and consumes one
 guest. A failed or interrupted submission is never retried automatically.
+The signed job carries a time budget bounded by the group policy. The guest
+starts that budget on its monotonic clock after authenticating and validating
+the job.
 
 ## Verify, measure, and recover
 

@@ -86,7 +86,6 @@ mod guest {
                     .verify(&wire::auth_message(&binding, &bytes), &signature)
                     .map_err(|_| anyhow!("invalid job authorization"))?;
                 let request: Request = serde_json::from_slice(&bytes)?;
-                let now = wire::now_ms()?;
                 let release_bytes = wire::decode(&request.release_descriptor, 8192)?;
                 ensure!(
                     hex::encode(Sha256::digest(&release_bytes)) == request.release,
@@ -96,7 +95,7 @@ mod guest {
                     &release_bytes,
                     &wire::decode(&request.release_signature, 64)?,
                     &digest::<32>(&group.release_public_key)?,
-                    now / 1000,
+                    rustls::pki_types::UnixTime::now().as_secs(),
                 )?;
                 verify_report_policy(&release, &report, binding)?;
                 ensure!(
@@ -104,17 +103,13 @@ mod guest {
                         && digest::<32>(&release.group_policy_sha256)? == policy_sha,
                     "job release does not identify this measured guest"
                 );
-                let remaining = request.expires_at_ms.saturating_sub(now);
-                let grant = group.permissions.limits.timeout_ms;
-                let outcome = if remaining == 0 || remaining > grant + 5_000 {
-                    Outcome::Rejected
-                } else if let Ok(inputs) = wire::validate_request(&request, &group) {
+                let outcome = if let Ok(inputs) = wire::validate_request(&request, &group) {
                     worker::execute(
                         root,
                         &group,
                         request.steps,
                         inputs,
-                        Instant::now() + Duration::from_millis(remaining.min(grant)),
+                        Instant::now() + Duration::from_millis(request.timeout_ms),
                     )
                 } else {
                     Outcome::Rejected

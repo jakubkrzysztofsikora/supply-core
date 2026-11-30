@@ -590,10 +590,51 @@ mod tests {
         let node = std::env::var_os("SUPPLY_TEST_NODE").context("set SUPPLY_TEST_NODE")?;
         let npm = std::env::var_os("SUPPLY_TEST_NPM").context("set SUPPLY_TEST_NPM")?;
         let work = tempfile::tempdir()?;
+        let fixture: [(&str, &[u8]); 3] = [
+            (
+                "package.json",
+                include_bytes!("../../../tests/fixtures/enclave-canary/package.json"),
+            ),
+            (
+                "index.cjs",
+                include_bytes!("../../../tests/fixtures/enclave-canary/index.cjs"),
+            ),
+            (
+                "install.cjs",
+                include_bytes!("../../../tests/fixtures/enclave-canary/install.cjs"),
+            ),
+        ];
+        let control = work.path().join("control");
+        fs::create_dir(&control)?;
+        for (name, bytes) in fixture {
+            fs::write(control.join(name), bytes)?;
+        }
+        let node_dir = Path::new(&node)
+            .parent()
+            .context("Node has no parent directory")?;
+        let path = std::env::join_paths([node_dir, Path::new("/usr/bin"), Path::new("/bin")])?;
+        let hook = std::process::Command::new(&node)
+            .arg(Path::new(&npm).join("bin/npm-cli.js"))
+            .args(["--offline", "--ignore-scripts=false", "run", "install"])
+            .current_dir(&control)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &control)
+            .output()?;
+        ensure!(
+            hook.status.success(),
+            "npm fixture install hook failed: {}",
+            String::from_utf8_lossy(&hook.stderr)
+        );
+        assert_eq!(
+            fs::read(control.join("install-marker.txt"))?,
+            b"lifecycle script ran\n"
+        );
+
         let runtime = work.path().join("runtime");
         fs::create_dir_all(runtime.join("usr/bin"))?;
         fs::create_dir_all(runtime.join("usr/lib/npm"))?;
-        fs::copy(node, runtime.join("usr/bin/node"))?;
+        fs::copy(&node, runtime.join("usr/bin/node"))?;
         fs::copy("/usr/bin/tar", runtime.join("usr/bin/tar"))?;
         ensure!(
             std::process::Command::new("cp")
@@ -618,12 +659,12 @@ mod tests {
             Vec::new(),
             flate2::Compression::default(),
         ));
-        let package =
-            br#"{"name":"fixture","version":"1.0.0","scripts":{"install":"touch marker"}}"#;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(package.len() as u64);
-        header.set_mode(0o644);
-        tar.append_data(&mut header, "package/package.json", package.as_slice())?;
+        for (name, bytes) in fixture {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, format!("package/{name}"), bytes)?;
+        }
         let archive = tar.into_inner()?.finish()?;
         let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(&archive)));
         fs::write(archives.join("fixture.tgz"), archive)?;
@@ -645,7 +686,9 @@ mod tests {
             None,
         )?;
         let installed = app.join("node_modules/supply-core-containment-canary");
-        assert_eq!(fs::read(installed.join("package.json"))?, package);
+        for (name, bytes) in fixture {
+            assert_eq!(fs::read(installed.join(name))?, bytes);
+        }
         assert!(!installed.join("install-marker.txt").exists());
         Ok(())
     }
