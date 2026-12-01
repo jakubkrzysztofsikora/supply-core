@@ -176,10 +176,13 @@ selects the appropriate libc variant from the original lockfile.
 The builder allows up to 256 MiB of downloaded npm archives, a 512 MiB
 staging application filesystem, a 384 MiB npm cache and scratch filesystem,
 and 576 MiB of combined installer output. It streams the tar to a temporary
-file and additionally caps installer diagnostics at 1 MiB. The installed
-tree is limited to 512 MiB of regular-file contents and 20,000 tar entries.
-Curated source files have a separate 64 MiB total limit. Allow about 2 GiB of free space
-for a large staging run, and allow the npm staging cgroup up to 1,536 MiB
+file and additionally caps installer diagnostics at 1 MiB. Failed npm
+installs report the exit status and escape the last 4 KiB of stderr.
+Timeouts and output-limit failures have separate error messages. The
+installed tree is limited to 512 MiB of regular-file contents and 20,000
+tar entries. Curated source files have a separate 64 MiB total limit.
+Allow about 2 GiB of free space for a large staging run, and allow the npm
+staging cgroup up to 1,536 MiB
 of memory for tmpfs and installation processes.
 
 Keep the delegated parent empty of processes and run the builder in a leaf

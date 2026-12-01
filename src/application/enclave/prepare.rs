@@ -27,6 +27,7 @@ const MAX_NPM_DOWNLOAD: u64 = 256 * MIB;
 const MAX_NPM_TREE: u64 = 512 * MIB;
 const MAX_NPM_CACHE: u64 = 384 * MIB;
 const MAX_NPM_TAR: usize = 576 * MIB as usize;
+const NPM_FAILURE_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const REGISTRY: &str = "https://registry.npmjs.org/";
 const INSTALLER: &str = r#"
 import { spawnSync } from 'node:child_process';
@@ -470,20 +471,37 @@ fn install_offline(
     ]);
     let packed = tempfile::tempfile_in(app.parent().context("application path lacks a parent")?)?;
     let process = spawn(cmd, Stdio::null(), cgroup)?;
-    let Capture::Exited(status, mut packed, _) = collect_into(
+    let captured = collect_into(
         process,
         packed,
         MAX_NPM_TAR,
         policy::MAX_FILE,
         Instant::now() + Duration::from_secs(240),
         cgroup,
-    )?
-    else {
-        anyhow::bail!("offline npm installation exceeded staging limits");
-    };
-    ensure!(status.success(), "offline npm installation failed");
+    )?;
+    let mut packed = check_installer_output(captured)?;
     packed.rewind()?;
     extract_installed(packed, app)
+}
+
+fn check_installer_output(captured: Capture<File>) -> Result<File> {
+    match captured {
+        Capture::TimedOut => anyhow::bail!("offline npm installation timed out"),
+        Capture::Exceeded => anyhow::bail!(
+            "offline npm installation exceeded its output limit ({} MiB combined, {} MiB stderr)",
+            MAX_NPM_TAR / MIB as usize,
+            policy::MAX_FILE / MIB as usize
+        ),
+        Capture::Exited(status, packed, _) if status.success() => Ok(packed),
+        Capture::Exited(status, _, stderr) => {
+            let start = stderr.len().saturating_sub(NPM_FAILURE_DIAGNOSTIC_BYTES);
+            let diagnostics = String::from_utf8_lossy(&stderr[start..]);
+            anyhow::bail!(
+                "offline npm installation failed ({status}), stderr tail: {:?}",
+                diagnostics.trim_end()
+            )
+        }
+    }
 }
 
 fn extract_installed(archive: impl Read, app: &Path) -> Result<()> {
@@ -579,6 +597,41 @@ mod tests {
     use super::*;
     use crate::application::enclave::wire;
     use sha2::Sha512;
+    use std::os::unix::process::ExitStatusExt;
+
+    const LARGE_NPM_FIXTURE_BYTES: u64 = 81 * MIB;
+
+    #[test]
+    fn installer_errors_distinguish_limits_and_escape_bounded_diagnostics() -> Result<()> {
+        let timeout = check_installer_output(Capture::TimedOut);
+        assert_eq!(
+            timeout.err().context("expected timeout")?.to_string(),
+            "offline npm installation timed out"
+        );
+        let exceeded = check_installer_output(Capture::Exceeded);
+        assert!(exceeded
+            .err()
+            .context("expected output limit")?
+            .to_string()
+            .contains("output limit"));
+        let mut stderr = vec![b'x'; 8192];
+        stderr.extend_from_slice(b"npm error\nENOSPC: no space left\x1b[2J\n");
+        let capture = Capture::Exited(
+            std::process::ExitStatus::from_raw(1 << 8),
+            tempfile::tempfile()?,
+            stderr,
+        );
+        let message = check_installer_output(capture)
+            .err()
+            .context("expected installation failure")?
+            .to_string();
+        assert!(message.contains("exit status: 1"));
+        assert!(message.contains("ENOSPC"));
+        assert!(!message.contains('\x1b'));
+        assert!(!message.contains('\n'));
+        assert!(message.len() < 5000);
+        Ok(())
+    }
 
     #[test]
     fn registry_locks_are_strict_and_integrity_is_checked() -> Result<()> {
@@ -671,6 +724,112 @@ mod tests {
         assert!(extract_installed(archive("../../outside")?.as_slice(), other.path()).is_err());
         Ok(())
     }
+
+    fn package_archive(files: &[(&str, &[u8])], large: bool) -> Result<Vec<u8>> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (name, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, format!("package/{name}"), *bytes)?;
+        }
+        if large {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(LARGE_NPM_FIXTURE_BYTES);
+            header.set_mode(0o644);
+            tar.append_data(
+                &mut header,
+                "package/payload.bin",
+                io::repeat(0).take(LARGE_NPM_FIXTURE_BYTES),
+            )?;
+        }
+        Ok(tar.into_inner()?.finish()?)
+    }
+
+    fn stage_installer_fixture(
+        app: &Path,
+        downloads: &Path,
+        canary: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let mut dependencies = BTreeMap::new();
+        let mut optional_dependencies = BTreeMap::new();
+        let mut packages = serde_json::Map::new();
+        let mut archives = BTreeMap::new();
+        let mut add = |name: &str, archive: Vec<u8>, optional: bool| {
+            let url = format!("{REGISTRY}{name}/-/{name}-1.0.0.tgz");
+            let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(&archive)));
+            let mut record = serde_json::json!({
+                "version": "1.0.0",
+                "resolved": &url,
+                "integrity": integrity,
+            });
+            if optional {
+                optional_dependencies.insert(name.to_owned(), "1.0.0");
+                record["optional"] = true.into();
+                record["os"] = serde_json::json!(["darwin"]);
+            } else {
+                dependencies.insert(name.to_owned(), "1.0.0");
+            }
+            packages.insert(format!("node_modules/{name}"), record);
+            archives.insert(url, archive);
+        };
+        let canary_name = "supply-core-containment-canary";
+        add(canary_name, package_archive(canary, false)?, false);
+        for index in 1..=16 {
+            let name = format!("vault-demo-{index:02}");
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "name": &name,
+                "version": "1.0.0",
+            }))?;
+            add(
+                &name,
+                package_archive(&[("package.json", &manifest)], index == 16)?,
+                false,
+            );
+        }
+        let optional_name = "vault-darwin-only";
+        let optional_manifest =
+            br#"{"name":"vault-darwin-only","version":"1.0.0","os":["darwin"]}"#;
+        add(
+            optional_name,
+            package_archive(&[("package.json", optional_manifest)], false)?,
+            true,
+        );
+        packages
+            .get_mut(&format!("node_modules/{canary_name}"))
+            .context("missing canary lock entry")?["hasInstallScript"] = true.into();
+        let root = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": dependencies,
+            "optionalDependencies": optional_dependencies,
+        });
+        fs::write(app.join("package.json"), serde_json::to_vec(&root)?)?;
+        packages.insert(String::new(), root);
+        let lock = serde_json::to_vec(&serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": packages,
+        }))?;
+        fs::write(app.join("package-lock.json"), &lock)?;
+        let selected = lock_urls(&lock)?;
+        assert_eq!(selected.len(), 17);
+        let optional_url = format!("{REGISTRY}{optional_name}/-/{optional_name}-1.0.0.tgz");
+        assert!(!selected.contains_key(&optional_url));
+        for (index, (url, integrity)) in selected.into_iter().enumerate() {
+            let bytes = archives.remove(&url).context("missing fixture archive")?;
+            let mut source =
+                ShaHasher.verified_npm_reader(Box::new(io::Cursor::new(bytes)), &integrity)?;
+            let mut output = File::create(downloads.join(format!("{index:04}.tgz")))?;
+            io::copy(&mut source, &mut output)?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires SUPPLY_TEST_NODE, SUPPLY_TEST_NPM and working Bubblewrap"]
     fn npm_installs_verified_archives_offline_inside_bubblewrap() -> Result<()> {
@@ -742,26 +901,7 @@ mod tests {
         let archives = work.path().join("archives");
         fs::create_dir(&app)?;
         fs::create_dir(&archives)?;
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::default(),
-        ));
-        for (name, bytes) in fixture {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            tar.append_data(&mut header, format!("package/{name}"), bytes)?;
-        }
-        let archive = tar.into_inner()?.finish()?;
-        let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(&archive)));
-        fs::write(archives.join("fixture.tgz"), archive)?;
-        let root = serde_json::json!({"name":"app","version":"1.0.0","dependencies":{"supply-core-containment-canary":"1.0.0"}});
-        fs::write(app.join("package.json"), serde_json::to_vec(&root)?)?;
-        let lock = serde_json::json!({"name":"app","version":"1.0.0","lockfileVersion":3,
-            "packages":{"":root,"node_modules/supply-core-containment-canary":{"version":"1.0.0",
-                "resolved":"https://registry.npmjs.org/supply-core-containment-canary/-/supply-core-containment-canary-1.0.0.tgz",
-                "integrity":integrity,"hasInstallScript":true}}});
-        fs::write(app.join("package-lock.json"), serde_json::to_vec(&lock)?)?;
+        stage_installer_fixture(&app, &archives, &fixture)?;
         let script = work.path().join("installer.mjs");
         fs::write(&script, INSTALLER)?;
         install_offline(
@@ -777,6 +917,18 @@ mod tests {
             assert_eq!(fs::read(installed.join(name))?, bytes);
         }
         assert!(!installed.join("install-marker.txt").exists());
+        for index in 1..=16 {
+            assert!(app
+                .join(format!("node_modules/vault-demo-{index:02}/package.json"))
+                .is_file());
+        }
+        assert!(!app.join("node_modules/vault-darwin-only").exists());
+        assert_eq!(
+            app.join("node_modules/vault-demo-16/payload.bin")
+                .metadata()?
+                .len(),
+            LARGE_NPM_FIXTURE_BYTES
+        );
         Ok(())
     }
 }
