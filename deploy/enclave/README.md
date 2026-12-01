@@ -92,8 +92,11 @@ hardware, software, and release details with the gate results.
 
 ## Prepare a workload group
 
-Use a dedicated trusted builder. The host can see the contents of the boot
-disk. Put public dependencies and approved application files in the image,
+Run `enclave prepare` on a dedicated, trusted Linux x86-64 builder. macOS
+and other client platforms can plan workloads and submit them to an attested
+guest using a bundle and release prepared on that builder. The host can see
+the contents of the boot disk. Put public dependencies and approved
+application files in the image,
 and send confidential inputs only over the attested connection. Keep release
 keys, credentials, and unrelated project files out of the build tree.
 Install and pin a static x86-64 Bubblewrap 0.11.1 or later with
@@ -165,7 +168,20 @@ list `package.json` and `package-lock.json` under `app_files` and set
 to a writable, delegated cgroup v2 parent with `cpu`, `memory`, and `pids`
 enabled in its subtree. The builder verifies tarball SRI before installation,
 runs npm offline with lifecycle scripts disabled inside a restricted staging
-sandbox, and validates the installed tree before publishing it.
+sandbox, and validates the installed tree before publishing it. Optional
+archives whose lock entries explicitly exclude Linux or x86-64 are omitted
+from the download when every reference to that archive qualifies. npm still
+selects the appropriate libc variant from the original lockfile.
+
+The builder allows up to 256 MiB of downloaded npm archives, a 512 MiB
+staging application filesystem, a 384 MiB npm cache and scratch filesystem,
+and 576 MiB of combined installer output. It streams the tar to a temporary
+file and additionally caps installer diagnostics at 1 MiB. The installed
+tree is limited to 512 MiB of regular-file contents and 20,000 tar entries.
+Curated source files have a separate 64 MiB total limit. Allow about 2 GiB of free space
+for a large staging run, and allow the npm staging cgroup up to 1,536 MiB
+of memory for tmpfs and installation processes.
+
 Keep the delegated parent empty of processes and run the builder in a leaf
 under it, with permission to migrate children across the common ancestor.
 The guest and builder kernels need `cgroup.kill` and `memory.swap.max`, as

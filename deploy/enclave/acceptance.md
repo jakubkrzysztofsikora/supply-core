@@ -65,3 +65,53 @@ clock and a separate timeout so process polling does not quantize short runs.
 These measurements cover process launch and local sandbox overhead.
 Enclave boot, hardware attestation, upload/download, and bundle preparation
 require the live benchmark. No production latency budget has been validated.
+
+## Full-project dependency vault follow-up
+
+The 2026-12-01 review pinned Supply Core to
+[`fc14f4e`](https://github.com/jakubkrzysztofsikora/supply-core/commit/fc14f4e1feb2bab343fa87f1024691db7717390b)
+and Skuba to
+[`f2ed4f2`](https://github.com/projektlustro/mod-my-page/commit/f2ed4f26a02ee6257b0204333c196b9f07da1409).
+The reviewer observed the 128 MiB npm download ceiling before installation.
+The installed dependency tree would also exceed the original 64 MiB staging
+filesystem and extraction ceilings. The tar capture and npm cache had
+separate limits.
+
+All 268 unique locked archives at the Skuba revision totaled 838,540,827
+bytes after integrity verification. The 145 archives retained by the
+Linux x86-64 selection totaled 179,815,380 bytes. npm installed 141 packages
+offline from that set outside Bubblewrap and produced a 448,358,400-byte
+dependency tar. The staged budgets in the [builder runbook](README.md) cover
+those measured sizes. The official command was attempted with a reconstructed
+manifest, the same dependency inputs, Node 22.23.5, and static Bubblewrap
+0.11.1. The Cloud executor refused the direct npm registry connection. Its
+cgroup v2 mount was read-only and the pinned sandbox policy could not start.
+The three dedicated sandbox tests failed to launch on both revisions.
+The native Skuba build and design check passed. The serial Skuba run
+against disposable PostgreSQL 17 failed 15 of 436 tests, including the 11
+analyzer-moderation failures in the original review. This run could not
+replay the reviewer's integrated workflow.
+
+### Remaining acceptance checks
+
+1. Recover the reviewer's manifest, stage runner, workflow, and raw logs.
+   On a trusted Linux x86-64 builder with registry access, a delegated
+   cgroup v2 parent, and pinned static Bubblewrap, rerun `enclave prepare`
+   for the review fixture. Compare the prepared dependency set and TypeScript
+   output with the native install at the same pin. Preserve the bundle
+   digest, preparation timings, and full command output.
+2. Rerun the three dedicated Bubblewrap tests with the original namespace
+   policy and the pinned versions of Node and npm. Repeat the client
+   install, help, and cryptographic fixtures on native macOS. The Linux
+   builder owns preparation and macOS can use the prepared release.
+3. Build and sign a workload image from the prepared bundle. On an AMD
+   SEV-SNP host with KVM, SEV, and vhost-vsock devices and a verifier-supported
+   certificate chain, run `enclave doctor` and the official vault-backed
+   TypeScript job. Retain the release ID, attestation result, containment
+   observations, and stage output.
+4. Fix and rerun the Skuba analyzer-gate cases in the fixture repository.
+   Use clean disposable PostgreSQL databases for the native and integrated
+   runs. Once both routes give comparable results, measure native and
+   official vault runs over 20 samples after two warm-ups. Report p50 and
+   p95 for cold preparation, prepared execution with guest boot and
+   attestation, and the full workflow.

@@ -1,7 +1,7 @@
 use super::{
     client::read_relative,
     policy, read_file,
-    worker::{bind, collect, sandbox_command, spawn, Capture, Cgroup},
+    worker::{bind, collect_into, sandbox_command, spawn, Capture, Cgroup},
 };
 use crate::{
     adapters::{crypto::ShaHasher, npm::validate_locked_registry_source},
@@ -20,8 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_RUNTIME: u64 = 384 * 1024 * 1024;
-const MAX_APP: u64 = 64 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const MAX_RUNTIME: u64 = 384 * MIB;
+const MAX_APP: u64 = 64 * MIB;
+const MAX_NPM_DOWNLOAD: u64 = 256 * MIB;
+const MAX_NPM_TREE: u64 = 512 * MIB;
+const MAX_NPM_CACHE: u64 = 384 * MIB;
+const MAX_NPM_TAR: usize = 576 * MIB as usize;
 const REGISTRY: &str = "https://registry.npmjs.org/";
 const INSTALLER: &str = r#"
 import { spawnSync } from 'node:child_process';
@@ -38,7 +43,10 @@ const run = (...args) => {
   ], {stdio: ['ignore', 2, 2]});
   if (result.status !== 0) process.exit(1);
 };
-for (const file of readdirSync('/archives').sort()) run('cache', 'add', '/archives/' + file);
+const files = readdirSync('/archives').sort();
+for (let start = 0; start < files.length; start += 16) {
+  run('cache', 'add', ...files.slice(start, start + 16).map(file => '/archives/' + file));
+}
 run('ci');
 mkdirSync('/app/node_modules', {recursive: true});
 const packed = spawnSync('/usr/bin/tar', ['--hard-dereference', '-cf', '-', 'node_modules'],
@@ -276,7 +284,7 @@ fn lock_urls(lock: &[u8]) -> Result<BTreeMap<String, String>> {
         packages.len() <= 4096 && packages.contains_key(""),
         "unsupported npm lock layout"
     );
-    let mut archives = BTreeMap::new();
+    let mut archives: BTreeMap<String, (&str, bool)> = BTreeMap::new();
     for (path, record) in packages {
         if path.is_empty() {
             ensure!(
@@ -304,11 +312,30 @@ fn lock_urls(lock: &[u8]) -> Result<BTreeMap<String, String>> {
             .as_str()
             .context("npm dependency is missing integrity")?;
         ShaHasher.verified_npm_reader(Box::new(io::empty()), integrity)?;
-        if let Some(previous) = archives.insert(url.to_owned(), integrity.to_owned()) {
-            ensure!(previous == integrity, "inconsistent npm archive integrity");
-        }
+        let needed = record["optional"].as_bool() != Some(true)
+            || !(excludes_platform(&record["os"], "linux")
+                || excludes_platform(&record["cpu"], "x64"));
+        let (previous, selected) = archives.entry(url.to_owned()).or_insert((integrity, false));
+        ensure!(*previous == integrity, "inconsistent npm archive integrity");
+        *selected |= needed;
     }
-    Ok(archives)
+    Ok(archives
+        .into_iter()
+        .filter(|(_, (_, needed))| *needed)
+        .map(|(url, (integrity, _))| (url, integrity.to_owned()))
+        .collect())
+}
+
+fn excludes_platform(list: &serde_json::Value, platform: &str) -> bool {
+    // Keep libc variants and ambiguous platform declarations for the pinned npm to resolve.
+    list.as_array().is_some_and(|values| {
+        !values.is_empty()
+            && values.iter().all(|value| {
+                value.as_str().is_some_and(|name| {
+                    !name.is_empty() && !name.starts_with('!') && name != "any" && name != platform
+                })
+            })
+    })
 }
 
 fn fetch_and_install(
@@ -339,7 +366,7 @@ fn fetch_and_install(
         .build()?;
     let fetch_start = Instant::now();
     let fetch_deadline = fetch_start + Duration::from_secs(240);
-    let mut remaining = 128 * 1024 * 1024;
+    let mut remaining = MAX_NPM_DOWNLOAD;
     for (index, (url, integrity)) in archives.into_iter().enumerate() {
         let timeout = fetch_deadline
             .checked_duration_since(Instant::now())
@@ -360,14 +387,18 @@ fn fetch_and_install(
             &mut Read::by_ref(&mut source).take(remaining + 1),
             &mut archive,
         )?;
-        ensure!(copied <= remaining, "npm archives exceed download limit");
+        ensure!(
+            copied <= remaining,
+            "npm archives exceed download limit ({} MiB)",
+            MAX_NPM_DOWNLOAD / MIB
+        );
         remaining -= copied;
     }
     let fetched = Instant::now();
     let script = staging.path().join("install.mjs");
     fs::write(&script, INSTALLER)?;
     let limits = policy::Limits {
-        memory_mib: 640,
+        memory_mib: 1536,
         processes: 64,
         timeout_ms: 240_000,
         output_bytes: policy::MAX_FILE,
@@ -420,13 +451,13 @@ fn install_offline(
     bind(&mut cmd, false, script, "/supply-install.mjs");
     cmd.args([
         "--size",
-        "67108864",
+        &MAX_NPM_TREE.to_string(),
         "--perms",
         "0777",
         "--tmpfs",
         "/app",
         "--size",
-        "134217728",
+        &MAX_NPM_CACHE.to_string(),
         "--perms",
         "0777",
         "--tmpfs",
@@ -437,10 +468,13 @@ fn install_offline(
         "/usr/bin/node",
         "/supply-install.mjs",
     ]);
+    let packed = tempfile::tempfile_in(app.parent().context("application path lacks a parent")?)?;
     let process = spawn(cmd, Stdio::null(), cgroup)?;
-    let Capture::Exited(status, packed, _) = collect(
+    let Capture::Exited(status, mut packed, _) = collect_into(
         process,
-        80 * 1024 * 1024,
+        packed,
+        MAX_NPM_TAR,
+        policy::MAX_FILE,
         Instant::now() + Duration::from_secs(240),
         cgroup,
     )?
@@ -448,14 +482,15 @@ fn install_offline(
         anyhow::bail!("offline npm installation exceeded staging limits");
     };
     ensure!(status.success(), "offline npm installation failed");
-    extract_installed(&packed, app)
+    packed.rewind()?;
+    extract_installed(packed, app)
 }
 
-fn extract_installed(bytes: &[u8], app: &Path) -> Result<()> {
+fn extract_installed(archive: impl Read, app: &Path) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     let mut links = BTreeMap::new();
     let mut total = 0_u64;
-    for (index, entry) in tar::Archive::new(bytes).entries()?.enumerate() {
+    for (index, entry) in tar::Archive::new(archive).entries()?.enumerate() {
         ensure!(index < 20_000, "installed npm tree has too many files");
         let mut entry = entry?;
         let name = entry
@@ -478,7 +513,11 @@ fn extract_installed(bytes: &[u8], app: &Path) -> Result<()> {
             total = total
                 .checked_add(entry.size())
                 .context("invalid npm file size")?;
-            ensure!(total <= MAX_APP, "installed npm tree exceeds its limit");
+            ensure!(
+                total <= MAX_NPM_TREE,
+                "installed npm tree exceeds its limit ({} MiB)",
+                MAX_NPM_TREE / MIB
+            );
             fs::create_dir_all(path.parent().context("npm path lacks a parent")?)?;
             let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
             io::copy(&mut entry, &mut file)?;
@@ -562,6 +601,54 @@ mod tests {
     }
 
     #[test]
+    fn lock_skips_only_clearly_incompatible_optional_archives() -> Result<()> {
+        let integrity = format!("sha512-{}", wire::encode(&Sha512::digest(b"test archive")));
+        let url = |name| format!("https://registry.npmjs.org/demo/-/{name}.tgz");
+        let lock = serde_json::to_vec(&serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/mac": {"resolved": url("mac"), "integrity": integrity, "optional": true, "os": ["darwin"]},
+                "node_modules/arm": {"resolved": url("arm"), "integrity": integrity, "optional": true, "cpu": ["arm64"]},
+                "node_modules/required": {"resolved": url("required"), "integrity": integrity, "os": ["darwin"]},
+                "node_modules/linux": {"resolved": url("linux"), "integrity": integrity, "optional": true, "os": ["darwin", "linux"]},
+                "node_modules/uncertain": {"resolved": url("uncertain"), "integrity": integrity, "optional": true, "os": ["!win32", "darwin"]},
+                "node_modules/libc": {"resolved": url("libc"), "integrity": integrity, "optional": true, "libc": ["musl"]},
+                "node_modules/shared": {"resolved": url("shared"), "integrity": integrity},
+                "node_modules/shared-optional": {"resolved": url("shared"), "integrity": integrity, "optional": true, "cpu": ["arm64"]}
+            }
+        }))?;
+        assert_eq!(
+            lock_urls(&lock)?.into_keys().collect::<Vec<_>>(),
+            ["libc", "linux", "required", "shared", "uncertain"].map(url)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_dependencies_can_exceed_the_curated_source_limit() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let size = 65 * 1024 * 1024;
+        let mut archive = tar::Builder::new(tempfile::tempfile_in(staging.path())?);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o644);
+        archive.append_data(
+            &mut header,
+            "node_modules/demo/data",
+            io::repeat(0).take(size),
+        )?;
+        let mut archive = archive.into_inner()?;
+        archive.rewind()?;
+        extract_installed(archive, staging.path())?;
+        assert_eq!(
+            fs::metadata(staging.path().join("node_modules/demo/data"))?.len(),
+            size
+        );
+        Ok(())
+    }
+
+    #[test]
     fn installed_tree_allows_only_contained_bin_symlinks() -> Result<()> {
         let archive = |target: &str| -> Result<Vec<u8>> {
             let mut archive = tar::Builder::new(Vec::new());
@@ -578,10 +665,10 @@ mod tests {
             Ok(archive.into_inner()?)
         };
         let app = tempfile::tempdir()?;
-        extract_installed(&archive("../demo/run")?, app.path())?;
+        extract_installed(archive("../demo/run")?.as_slice(), app.path())?;
         assert_eq!(fs::read(app.path().join("node_modules/.bin/demo"))?, b"ok");
         let other = tempfile::tempdir()?;
-        assert!(extract_installed(&archive("../../outside")?, other.path()).is_err());
+        assert!(extract_installed(archive("../../outside")?.as_slice(), other.path()).is_err());
         Ok(())
     }
     #[test]
