@@ -480,9 +480,16 @@ pub fn collect_into<W: Write + Send + 'static>(
                 == exit.code().map(i64::from)
                 && exit.code().is_some()
         }),
-        "sandbox did not report a workload exit"
+        "sandbox did not report a workload exit ({exit}), stderr tail: {}",
+        stderr_tail(&stderr)
     );
     Ok(Capture::Exited(exit, stdout, stderr))
+}
+
+pub(super) fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+    let start = stderr.len().saturating_sub(MAX_DIAGNOSTIC_BYTES);
+    format!("{:?}", String::from_utf8_lossy(&stderr[start..]).trim_end())
 }
 
 struct OutputBudget {
@@ -712,13 +719,17 @@ mod tests {
         ));
         let mut missing = sandbox_command(bwrap, runtime.path())?;
         missing.args(["--", "/usr/bin/this-program-does-not-exist"]);
-        assert!(collect(
+        let failure = collect(
             spawn(missing, Stdio::null(), None)?,
             1024,
             Instant::now() + Duration::from_secs(5),
-            None
+            None,
         )
-        .is_err());
+        .err()
+        .context("missing workload should fail")?
+        .to_string();
+        assert!(failure.contains("sandbox did not report a workload exit"));
+        assert!(failure.contains("/usr/bin/this-program-does-not-exist"));
         Ok(())
     }
 }

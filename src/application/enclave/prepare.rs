@@ -1,7 +1,7 @@
 use super::{
     client::read_relative,
     policy, read_file,
-    worker::{bind, collect_into, sandbox_command, spawn, Capture, Cgroup},
+    worker::{bind, collect_into, sandbox_command, spawn, stderr_tail, Capture, Cgroup},
 };
 use crate::{
     adapters::{crypto::ShaHasher, npm::validate_locked_registry_source},
@@ -27,7 +27,6 @@ const MAX_NPM_DOWNLOAD: u64 = 256 * MIB;
 const MAX_NPM_TREE: u64 = 512 * MIB;
 const MAX_NPM_CACHE: u64 = 384 * MIB;
 const MAX_NPM_TAR: usize = 576 * MIB as usize;
-const NPM_FAILURE_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const REGISTRY: &str = "https://registry.npmjs.org/";
 const INSTALLER: &str = r#"
 import { spawnSync } from 'node:child_process';
@@ -36,13 +35,22 @@ copyFileSync('/npm-input/package.json', '/app/package.json');
 copyFileSync('/npm-input/package-lock.json', '/app/package-lock.json');
 writeFileSync('/scratch/npm-user', '');
 writeFileSync('/scratch/npm-global', '');
+const checkChild = (result, task) => {
+  if (result.status === 0) return;
+  if (result.error) {
+    console.error(task + ' could not start: ' + result.error.message);
+  } else if (result.signal) {
+    console.error(task + ' terminated by ' + result.signal);
+  }
+  process.exit(result.status ?? 1);
+};
 const run = (...args) => {
   const result = spawnSync('/usr/bin/node', ['/usr/lib/npm/bin/npm-cli.js',
     '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
     '--cache=/scratch/cache', '--userconfig=/scratch/npm-user', '--globalconfig=/scratch/npm-global',
     ...args
   ], {stdio: ['ignore', 2, 2]});
-  if (result.status !== 0) process.exit(1);
+  checkChild(result, 'npm ' + args[0]);
 };
 const files = readdirSync('/archives').sort();
 for (let start = 0; start < files.length; start += 16) {
@@ -52,7 +60,7 @@ run('ci');
 mkdirSync('/app/node_modules', {recursive: true});
 const packed = spawnSync('/usr/bin/tar', ['--hard-dereference', '-cf', '-', 'node_modules'],
   {stdio: 'inherit'});
-if (packed.status !== 0) process.exit(1);
+checkChild(packed, 'tar');
 "#;
 
 #[derive(Args)]
@@ -494,11 +502,9 @@ fn check_installer_output(captured: Capture<File>) -> Result<File> {
         ),
         Capture::Exited(status, packed, _) if status.success() => Ok(packed),
         Capture::Exited(status, _, stderr) => {
-            let start = stderr.len().saturating_sub(NPM_FAILURE_DIAGNOSTIC_BYTES);
-            let diagnostics = String::from_utf8_lossy(&stderr[start..]);
             anyhow::bail!(
-                "offline npm installation failed ({status}), stderr tail: {:?}",
-                diagnostics.trim_end()
+                "offline npm installation failed ({status}), stderr tail: {}",
+                stderr_tail(&stderr)
             )
         }
     }
@@ -904,14 +910,17 @@ mod tests {
         stage_installer_fixture(&app, &archives, &fixture)?;
         let script = work.path().join("installer.mjs");
         fs::write(&script, INSTALLER)?;
-        install_offline(
-            &app,
-            &runtime,
-            Path::new("/usr/bin/bwrap"),
-            &archives,
-            &script,
-            None,
-        )?;
+        let install = || {
+            install_offline(
+                &app,
+                &runtime,
+                Path::new("/usr/bin/bwrap"),
+                &archives,
+                &script,
+                None,
+            )
+        };
+        install()?;
         let installed = app.join("node_modules/supply-core-containment-canary");
         for (name, bytes) in fixture {
             assert_eq!(fs::read(installed.join(name))?, bytes);
@@ -929,6 +938,15 @@ mod tests {
                 .len(),
             LARGE_NPM_FIXTURE_BYTES
         );
+        let tar = runtime.join("usr/bin/tar");
+        fs::remove_file(&tar)?;
+        let failure = install().err().context("missing tar should fail")?;
+        assert!(failure.to_string().contains("tar could not start"));
+
+        fs::write(&tar, b"#!/usr/bin/node\nprocess.exit(42);\n")?;
+        fs::set_permissions(&tar, fs::Permissions::from_mode(0o755))?;
+        let failure = install().err().context("tar failure should propagate")?;
+        assert!(failure.to_string().contains("exit status: 42"));
         Ok(())
     }
 }
