@@ -10,7 +10,10 @@ use supply_core::{
         http::app_with_policy,
         npm::HttpNpmRegistry,
         nuget::{package_version_from_nuget, parse_packages_lock, HttpNuGetRegistry},
-        osv::{NoopVulnerabilitySource, OsvVulnerabilitySource, ReqwestOsvTransport},
+        osv::{
+            with_range_corrections, NoopVulnerabilitySource, OsvVulnerabilitySource,
+            ReqwestOsvTransport,
+        },
         pypi::{package_version_from_pypi, parse_requirements, HttpPyPiRegistry},
         storage::MemoryMetadataStore,
     },
@@ -1265,6 +1268,7 @@ fn handle_npm_evaluation_result(
 fn vulnerability_source(
     use_osv: bool,
     osv_cache: Option<&Path>,
+    policy: &supply_core::domain::Policy,
 ) -> Result<Box<dyn supply_core::ports::VulnerabilitySource>> {
     if !use_osv {
         return Ok(Box::new(NoopVulnerabilitySource));
@@ -1275,8 +1279,11 @@ fn vulnerability_source(
             .unwrap_or_else(std::env::temp_dir)
             .join(".local/share/supply-core/osv-cache")
     });
-    Ok(Box::new(
-        OsvVulnerabilitySource::new(Box::new(ReqwestOsvTransport::new()?)).with_cache(cache),
+    Ok(with_range_corrections(
+        Box::new(
+            OsvVulnerabilitySource::new(Box::new(ReqwestOsvTransport::new()?)).with_cache(cache),
+        ),
+        policy,
     ))
 }
 
@@ -1295,7 +1302,7 @@ fn snapshot_pip(
     if let Some(path) = findings {
         supply_core::adapters::storage::FindingFile::new(path).load_into(&store)?;
     }
-    let vulns = vulnerability_source(use_osv, osv_cache)?;
+    let vulns = vulnerability_source(use_osv, osv_cache, policy)?;
     let now = chrono::Utc::now();
     let mut entries = vec![];
     let mut errors: Vec<serde_json::Value> = gaps
@@ -1377,7 +1384,7 @@ fn snapshot_nuget(
     if let Some(path) = findings {
         supply_core::adapters::storage::FindingFile::new(path).load_into(&store)?;
     }
-    let vulns = vulnerability_source(use_osv, osv_cache)?;
+    let vulns = vulnerability_source(use_osv, osv_cache, policy)?;
     let now = chrono::Utc::now();
     let mut entries = vec![];
     let mut errors: Vec<serde_json::Value> = gaps

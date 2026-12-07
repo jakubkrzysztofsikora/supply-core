@@ -135,12 +135,14 @@ pub fn scan(
             return Ok((report, 1));
         }
     };
-    let vulnerabilities =
-        crate::adapters::osv::OsvVulnerabilitySource::new(transport).with_cache(cache);
+    let vulnerabilities = crate::adapters::osv::with_range_corrections(
+        Box::new(crate::adapters::osv::OsvVulnerabilitySource::new(transport).with_cache(cache)),
+        policy,
+    );
     let evaluator = PackageEvaluator {
         policy,
         clock: &clock,
-        vulns: &vulnerabilities,
+        vulns: vulnerabilities.as_ref(),
         metadata: &metadata_store,
         ledger: crate::application::ledger::LedgerRecorder::open_in_memory()?,
     };
