@@ -36,7 +36,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Verify connectivity to a Supply Core confidential guest.
+    /// Plan and run workloads for a Supply Core confidential guest.
+    #[command(
+        after_help = "Bundle preparation (enclave prepare) requires a trusted Linux x86-64 builder."
+    )]
     Enclave {
         #[command(subcommand)]
         command: supply_core::application::enclave::EnclaveCommand,

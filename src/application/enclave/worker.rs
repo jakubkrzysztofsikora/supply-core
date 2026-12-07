@@ -402,8 +402,8 @@ pub fn spawn(command: Command, stdin: Stdio, cgroup: Option<&Cgroup>) -> Result<
     Ok(Launched { child, status })
 }
 
-pub enum Capture {
-    Exited(ExitStatus, Vec<u8>, Vec<u8>),
+pub enum Capture<T = Vec<u8>> {
+    Exited(ExitStatus, T, Vec<u8>),
     TimedOut,
     Exceeded,
 }
@@ -414,6 +414,17 @@ pub fn collect(
     deadline: Instant,
     cgroup: Option<&Cgroup>,
 ) -> Result<Capture> {
+    collect_into(launched, Vec::new(), limit, limit, deadline, cgroup)
+}
+
+pub fn collect_into<W: Write + Send + 'static>(
+    launched: Launched,
+    stdout: W,
+    limit: usize,
+    stderr_limit: usize,
+    deadline: Instant,
+    cgroup: Option<&Cgroup>,
+) -> Result<Capture<W>> {
     let Launched {
         mut child,
         mut status,
@@ -426,8 +437,8 @@ pub fn collect(
     });
     let out_budget = Arc::clone(&budget);
     let err_budget = Arc::clone(&budget);
-    let out = thread::spawn(move || bounded(out, &out_budget));
-    let err = thread::spawn(move || bounded(err, &err_budget));
+    let out = thread::spawn(move || bounded(out, stdout, limit, &out_budget));
+    let err = thread::spawn(move || bounded(err, Vec::new(), stderr_limit, &err_budget));
     let exit = loop {
         if let Some(exit) = child.try_wait()? {
             break Some(exit);
@@ -469,9 +480,16 @@ pub fn collect(
                 == exit.code().map(i64::from)
                 && exit.code().is_some()
         }),
-        "sandbox did not report a workload exit"
+        "sandbox did not report a workload exit ({exit}), stderr tail: {}",
+        stderr_tail(&stderr)
     );
     Ok(Capture::Exited(exit, stdout, stderr))
+}
+
+pub(super) fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+    let start = stderr.len().saturating_sub(MAX_DIAGNOSTIC_BYTES);
+    format!("{:?}", String::from_utf8_lossy(&stderr[start..]).trim_end())
 }
 
 struct OutputBudget {
@@ -479,19 +497,28 @@ struct OutputBudget {
     exceeded: AtomicBool,
 }
 
-fn bounded(mut reader: impl Read, budget: &OutputBudget) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+fn bounded<W: Write>(
+    mut reader: impl Read,
+    mut writer: W,
+    mut stream_remaining: usize,
+    budget: &OutputBudget,
+) -> io::Result<W> {
     let mut buffer = [0; 8192];
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
-            return Ok(bytes);
+            return Ok(writer);
         }
+        let Some(next_stream_remaining) = stream_remaining.checked_sub(read) else {
+            budget.exceeded.store(true, Ordering::Release);
+            return Ok(writer);
+        };
+        stream_remaining = next_stream_remaining;
         let mut remaining = budget.remaining.load(Ordering::Acquire);
         loop {
             let Some(next) = remaining.checked_sub(read) else {
                 budget.exceeded.store(true, Ordering::Release);
-                return Ok(bytes);
+                return Ok(writer);
             };
             match budget.remaining.compare_exchange_weak(
                 remaining,
@@ -503,7 +530,7 @@ fn bounded(mut reader: impl Read, budget: &OutputBudget) -> io::Result<Vec<u8>> 
                 Err(observed) => remaining = observed,
             }
         }
-        bytes.extend_from_slice(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
     }
 }
 
@@ -609,6 +636,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streaming_capture_enforces_stream_and_shared_budgets() -> Result<()> {
+        let budget = OutputBudget {
+            remaining: AtomicUsize::new(8),
+            exceeded: AtomicBool::new(false),
+        };
+        let mut output = bounded(b"archive".as_slice(), tempfile::tempfile()?, 8, &budget)?;
+        output.rewind()?;
+        let mut actual = Vec::new();
+        output.read_to_end(&mut actual)?;
+        assert_eq!(actual, b"archive");
+        assert!(bounded(b"log".as_slice(), Vec::new(), 3, &budget)?.is_empty());
+        assert!(budget.exceeded.load(Ordering::Acquire));
+
+        let budget = OutputBudget {
+            remaining: AtomicUsize::new(8),
+            exceeded: AtomicBool::new(false),
+        };
+        assert!(bounded(b"log".as_slice(), Vec::new(), 2, &budget)?.is_empty());
+        assert!(budget.exceeded.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
     fn stdin_backing_file_cannot_be_modified() -> Result<()> {
         let mut file = sealed_input(b"payload")?;
         assert!(file.write_all(b"change").is_err());
@@ -669,13 +719,17 @@ mod tests {
         ));
         let mut missing = sandbox_command(bwrap, runtime.path())?;
         missing.args(["--", "/usr/bin/this-program-does-not-exist"]);
-        assert!(collect(
+        let failure = collect(
             spawn(missing, Stdio::null(), None)?,
             1024,
             Instant::now() + Duration::from_secs(5),
-            None
+            None,
         )
-        .is_err());
+        .err()
+        .context("missing workload should fail")?
+        .to_string();
+        assert!(failure.contains("sandbox did not report a workload exit"));
+        assert!(failure.contains("/usr/bin/this-program-does-not-exist"));
         Ok(())
     }
 }
