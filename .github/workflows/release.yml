@@ -24,12 +24,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            runner: [self-hosted, supply-core-linux]
+            runner: ubuntu-latest
             name: supply-core-linux-x86_64
           - target: aarch64-apple-darwin
             runner: macos-latest
             name: supply-core-darwin-arm64
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
@@ -39,13 +38,9 @@ jobs:
       - name: Install musl tools (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
-          if command -v musl-gcc >/dev/null 2>&1; then
-            echo "musl tools already present"
-          else
-            echo "musl-gcc missing from supply-core-runner image; rebuild the image" >&2
-            exit 1
+          if ! command -v musl-gcc >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           fi
-
       - name: Use isolated Rust toolchain (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
@@ -83,7 +78,7 @@ jobs:
     name: Publish GitHub Release
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
     needs: [build-binaries]
-    runs-on: [self-hosted, supply-core-linux]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
