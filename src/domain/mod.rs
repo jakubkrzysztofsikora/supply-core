@@ -589,14 +589,52 @@ impl Default for QuarantinePolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisoryException {
+    pub ecosystem: String,
+    pub package: String,
+    pub version: String,
+    pub advisory: String,
+    #[serde(default)]
+    pub reason: String,
+}
+impl AdvisoryException {
+    pub fn matches(
+        &self,
+        ecosystem: &Ecosystem,
+        package: &str,
+        version: &str,
+        finding: &VulnerabilityFinding,
+    ) -> bool {
+        let eco = match ecosystem {
+            Ecosystem::Npm => "npm",
+            Ecosystem::PyPi => "pypi",
+            Ecosystem::NuGet => "nuget",
+            Ecosystem::DockerImage => "docker",
+            Ecosystem::GitHubActions => "github_actions",
+            Ecosystem::AzurePipelines => "azure_pipelines",
+        };
+        self.ecosystem.eq_ignore_ascii_case(eco)
+            && self.package == package
+            && self.version == version
+            && (self.advisory.eq_ignore_ascii_case(&finding.id)
+                || finding
+                    .aliases
+                    .iter()
+                    .any(|alias| self.advisory.eq_ignore_ascii_case(alias)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VulnerabilityPolicy {
     pub block_severities: Vec<Severity>,
+    pub exceptions: Vec<AdvisoryException>,
 }
 impl Default for VulnerabilityPolicy {
     fn default() -> Self {
         Self {
             block_severities: vec![Severity::High, Severity::Critical],
+            exceptions: Vec::new(),
         }
     }
 }
@@ -607,6 +645,17 @@ impl VulnerabilityPolicy {
             .map(Severity::rank)
             .min()
             .is_some_and(|minimum| severity.rank() >= minimum)
+    }
+    pub fn is_excepted(
+        &self,
+        ecosystem: &Ecosystem,
+        package: &str,
+        version: &str,
+        finding: &VulnerabilityFinding,
+    ) -> bool {
+        self.exceptions
+            .iter()
+            .any(|exception| exception.matches(ecosystem, package, version, finding))
     }
 }
 
@@ -1406,6 +1455,32 @@ mod tests {
             withdrawn: None,
         }];
         assert!(blocks_vulnerability(&f, &VulnerabilityPolicy::default()).is_some());
+    }
+    #[test]
+    fn advisory_exception_matches_only_exact_package_version_and_id() {
+        let finding = VulnerabilityFinding {
+            source: "OSV".into(),
+            id: "GHSA-mp7h-j8pr-w35w".into(),
+            severity: Severity::High,
+            summary: "false positive".into(),
+            aliases: vec!["CVE-2026-0001".into()],
+            modified: None,
+            withdrawn: None,
+        };
+        let policy = VulnerabilityPolicy {
+            exceptions: vec![AdvisoryException {
+                ecosystem: "npm".into(),
+                package: "vue-i18n".into(),
+                version: "11.4.24".into(),
+                advisory: "GHSA-mp7h-j8pr-w35w".into(),
+                reason: "OSV unclosed <9.0.0 range".into(),
+            }],
+            ..VulnerabilityPolicy::default()
+        };
+        assert!(policy.is_excepted(&Ecosystem::Npm, "vue-i18n", "11.4.24", &finding));
+        assert!(!policy.is_excepted(&Ecosystem::Npm, "vue-i18n", "11.4.13", &finding));
+        assert!(!policy.is_excepted(&Ecosystem::Npm, "other-pkg", "11.4.24", &finding));
+        assert!(!policy.is_excepted(&Ecosystem::PyPi, "vue-i18n", "11.4.24", &finding));
     }
     #[test]
     fn classifies_pipeline_refs() {

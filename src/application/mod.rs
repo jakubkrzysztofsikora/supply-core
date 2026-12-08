@@ -107,7 +107,9 @@ impl<'a> PackageEvaluator<'a> {
                 let findings =
                     self.vulns
                         .query_version(ecosystem.clone(), name, query_version_text)?;
-                if let Some(reason) = self.vulnerability_reason(&findings) {
+                if let Some(reason) =
+                    self.vulnerability_reason(&ecosystem, name, version_text, &findings)
+                {
                     return self.fallback_or_block(version, requested, version_text, reason);
                 }
             }
@@ -160,7 +162,7 @@ impl<'a> PackageEvaluator<'a> {
             self.vulns
                 .query(ecosystem.clone(), name, &version.version)?
         };
-        if let Some(reason) = self.vulnerability_reason(&findings) {
+        if let Some(reason) = self.vulnerability_reason(&ecosystem, name, version_text, &findings) {
             return self.fallback_or_block(version, requested, version_text, reason);
         }
         if is_version_quarantined(
@@ -181,12 +183,28 @@ impl<'a> PackageEvaluator<'a> {
         }
         Ok(decision)
     }
-    fn vulnerability_reason(&self, findings: &[VulnerabilityFinding]) -> Option<String> {
-        strongest_osv_vulnerability(findings).or_else(|| {
+    fn vulnerability_reason(
+        &self,
+        ecosystem: &Ecosystem,
+        package: &str,
+        version: &str,
+        findings: &[VulnerabilityFinding],
+    ) -> Option<String> {
+        let active: Vec<VulnerabilityFinding> = findings
+            .iter()
+            .filter(|finding| {
+                !self
+                    .policy
+                    .vulnerabilities
+                    .is_excepted(ecosystem, package, version, finding)
+            })
+            .cloned()
+            .collect();
+        strongest_osv_vulnerability(&active).or_else(|| {
             if self.policy.quarantine.cve_keeps_quarantined {
-                strongest_vulnerability(findings)
+                strongest_vulnerability(&active)
             } else {
-                blocks_vulnerability(findings, &self.policy.vulnerabilities)
+                blocks_vulnerability(&active, &self.policy.vulnerabilities)
             }
         })
     }
@@ -236,7 +254,12 @@ impl<'a> PackageEvaluator<'a> {
                 Some(requested_range),
             )? {
                 let findings = self.vulns.query(ecosystem.clone(), name, &frozen.version)?;
-                if let Some(fallback_reason) = self.vulnerability_reason(&findings) {
+                if let Some(fallback_reason) = self.vulnerability_reason(
+                    ecosystem,
+                    name,
+                    frozen.version.canonical(),
+                    &findings,
+                ) {
                     return Ok(Decision::block(
                         name,
                         Some(requested_version_text.to_string()),
