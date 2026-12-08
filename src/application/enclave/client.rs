@@ -497,7 +497,8 @@ pub(crate) fn rename_directory(source: &Path, target: &Path) -> Result<()> {
     let target = CString::new(target.as_os_str().as_bytes())?;
     // RENAME_NOREPLACE makes concurrent publication and preexisting files fail atomically.
     let status = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             source.as_ptr(),
             libc::AT_FDCWD,
