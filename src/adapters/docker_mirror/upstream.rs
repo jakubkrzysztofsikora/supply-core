@@ -17,6 +17,24 @@ pub(super) struct Manifest {
     pub bytes: Vec<u8>,
 }
 
+fn docker_hub_redirect_allowed(target: &Url, hops: usize) -> bool {
+    let docker_cdn = matches!(
+        target.host_str(),
+        Some(
+            "production.cloudflare.docker.com"
+                | "production.cloudfront.docker.com"
+                | "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+                | "docker-images-prod.s3.dualstack.us-east-1.amazonaws.com"
+        )
+    );
+    hops < 5
+        && target.scheme() == "https"
+        && target.port_or_known_default() == Some(443)
+        && target.username().is_empty()
+        && target.password().is_none()
+        && docker_cdn
+}
+
 impl Upstream {
     pub fn docker_hub() -> anyhow::Result<Self> {
         Self::new(
@@ -31,28 +49,9 @@ impl Upstream {
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(300))
             .redirect(redirect::Policy::custom(|attempt| {
-                let target = attempt.url();
-                let docker_cdn = matches!(
-                    target.host_str(),
-                    Some("production.cloudflare.docker.com" | "production.cloudfront.docker.com"
-                        | "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com")
-                );
-                if attempt.previous().len() < 5
-                    && target.scheme() == "https"
-                    && target.port_or_known_default() == Some(443)
-                    && target.username().is_empty()
-                    && target.password().is_none()
-                    && docker_cdn
-                {
+                if docker_hub_redirect_allowed(attempt.url(), attempt.previous().len()) {
                     attempt.follow()
                 } else {
-                    eprintln!(
-                        "Docker Hub redirect rejected: host={:?}, scheme={}, port={:?}, hops={}",
-                        target.host_str(),
-                        target.scheme(),
-                        target.port_or_known_default(),
-                        attempt.previous().len()
-                    );
                     attempt.error("unexpected Docker Hub redirect")
                 }
             }));
@@ -220,4 +219,29 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_hub_s3_redirect_preserves_origin_restrictions() -> anyhow::Result<()> {
+        let allowed =
+            Url::parse("https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob")?;
+        assert!(docker_hub_redirect_allowed(&allowed, 1));
+        assert!(!docker_hub_redirect_allowed(&allowed, 5));
+        for blocked in [
+            "http://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob",
+            "https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:8443/blob",
+            "https://user@docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob",
+            "https://:password@docker-images-prod.s3.dualstack.us-east-1.amazonaws.com/blob",
+            "https://docker-images-prod.s3.dualstack.us-east-1.amazonaws.com.evil.invalid/blob",
+            "https://other-bucket.s3.dualstack.us-east-1.amazonaws.com/blob",
+            "https://example.invalid/blob",
+        ] {
+            assert!(!docker_hub_redirect_allowed(&Url::parse(blocked)?, 1));
+        }
+        Ok(())
+    }
 }

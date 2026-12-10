@@ -526,6 +526,8 @@ blob range requests, and pagination of released cache entries. Push and delete
 operations, private Hub authentication, and standalone OCI artifacts are outside
 this mirror's scope.
 
+Upstream redirects are restricted to exact Docker Hub CDN hosts, including `docker-images-prod.s3.dualstack.us-east-1.amazonaws.com` for regional blob delivery. Redirect targets require HTTPS on port 443, no embedded credentials, and fewer than 5 hops. Arbitrary S3 buckets and hostname suffix matches are not allowed; downloaded content still undergoes digest and vulnerability checks.
+
 Run the Docker Engine integration test against a local daemon.
 
 ```sh
