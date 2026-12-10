@@ -9,6 +9,13 @@ on:
       tag:
         description: 'Tag to release (e.g. v0.2.0)'
         required: true
+      linux_runner:
+        description: Linux binary build runner
+        type: choice
+        default: hosted
+        options:
+          - hosted
+          - self-hosted
 
 permissions:
   contents: write
@@ -18,7 +25,7 @@ jobs:
   build-binaries:
     name: Build Binary (${{ matrix.name }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.target == 'x86_64-unknown-linux-musl' && inputs.linux_runner == 'self-hosted' && fromJSON('["self-hosted","supply-core-linux"]') || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:

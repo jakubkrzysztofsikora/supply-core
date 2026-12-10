@@ -762,8 +762,15 @@ cargo test -- --ignored
 
 CI checks formatting, tests, Clippy, and maintains an 85% library line-coverage floor via `cargo-llvm-cov`.
 
-The self-hosted Linux runner installs Rust into a job-local `RUSTUP_HOME` under
-`RUNNER_TEMP`, so toolchain updates work in disposable containers.
+CI and Linux release builds support both GitHub-hosted and self-hosted runners. Pushes, schedules and release tags default to GitHub-hosted runners; manual workflow runs accept `linux_runner=hosted` or `linux_runner=self-hosted`. Self-hosted jobs require both `self-hosted` and `supply-core-linux` labels. This is explicit selection, not automatic failover for a queued job.
+
+The full sandbox suite and Docker quarantine check remain GitHub-hosted; macOS binaries remain on macOS runners. All existing tests and coverage floors apply regardless of the selected Linux runner. Linux jobs install Rust into a job-local `RUSTUP_HOME` under `RUNNER_TEMP`.
+
+```bash
+gh workflow run ci.yml -f linux_runner=hosted
+gh workflow run ci.yml -f linux_runner=self-hosted
+gh workflow run release.yml -f tag=v0.5.6 -f linux_runner=self-hosted
+```
 
 ---
 

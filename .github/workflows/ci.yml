@@ -1,6 +1,14 @@
 name: CI
 on:
   workflow_dispatch:
+    inputs:
+      linux_runner:
+        description: Linux runner for tests, coverage and registry E2E
+        type: choice
+        default: hosted
+        options:
+          - hosted
+          - self-hosted
   schedule:
     - cron: '23 3 * * *'
   pull_request:
@@ -11,7 +19,7 @@ permissions:
 jobs:
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
-    runs-on: [self-hosted, supply-core-linux]
+    runs-on: ${{ inputs.linux_runner == 'self-hosted' && fromJSON('["self-hosted","supply-core-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
@@ -63,7 +71,7 @@ jobs:
           python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 85 --enclave-minimum 40
   coverage:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true
-    runs-on: [self-hosted, supply-core-linux]
+    runs-on: ${{ inputs.linux_runner == 'self-hosted' && fromJSON('["self-hosted","supply-core-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
@@ -73,16 +81,14 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - run: cargo install cargo-llvm-cov --version 0.9.1 --locked
-      # Keep the existing core floor and track the hardware-dependent enclave
-      # component separately. This runner lacks Bubblewrap and SEV-SNP.
-      - name: Check self-hosted coverage
+      - name: Check baseline coverage
         run: |
           coverage="$RUNNER_TEMP/supply-core-coverage.json"
           cargo llvm-cov --locked --json --summary-only --output-path "$coverage"
           python3 .github/scripts/check-coverage.py "$coverage" --core-minimum 81 --enclave-minimum 30
   registry-e2e:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, supply-core-linux]
+    runs-on: ${{ inputs.linux_runner == 'self-hosted' && fromJSON('["self-hosted","supply-core-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
