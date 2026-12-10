@@ -46,6 +46,13 @@ impl Upstream {
                 {
                     attempt.follow()
                 } else {
+                    eprintln!(
+                        "Docker Hub redirect rejected: host={:?}, scheme={}, port={:?}, hops={}",
+                        target.host_str(),
+                        target.scheme(),
+                        target.port_or_known_default(),
+                        attempt.previous().len()
+                    );
                     attempt.error("unexpected Docker Hub redirect")
                 }
             }));
