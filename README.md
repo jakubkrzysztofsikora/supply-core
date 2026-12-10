@@ -739,6 +739,12 @@ github_actions:
   require_full_sha_pin: true
 ```
 
+### Correcting an advisory's affected ranges
+
+`vulnerabilities.range_corrections` replaces the affected-version ranges for an exact advisory ID, ecosystem and package. Each entry has `id`, `ecosystem`, `package` and `ranges`; each range supports inclusive `introduced`, exclusive `fixed`, or inclusive `last_affected` bounds. No corrections are enabled by default.
+
+Use reviewed advisory data to supply the complete affected range set. A matching finding is removed only when the queried version is outside every corrected range. Versions inside any range remain reported. Empty ranges, invalid versions, malformed bounds and inverted ranges retain the finding rather than suppressing it. Existing exact-version `vulnerabilities.exceptions` remain available independently.
+
 ---
 
 ## Development & Testing

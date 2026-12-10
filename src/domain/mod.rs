@@ -629,12 +629,14 @@ impl AdvisoryException {
 pub struct VulnerabilityPolicy {
     pub block_severities: Vec<Severity>,
     pub exceptions: Vec<AdvisoryException>,
+    pub range_corrections: Vec<AdvisoryRangeCorrection>,
 }
 impl Default for VulnerabilityPolicy {
     fn default() -> Self {
         Self {
             block_severities: vec![Severity::High, Severity::Critical],
             exceptions: Vec::new(),
+            range_corrections: Vec::new(),
         }
     }
 }
@@ -657,6 +659,26 @@ impl VulnerabilityPolicy {
             .iter()
             .any(|exception| exception.matches(ecosystem, package, version, finding))
     }
+}
+
+/// Replaces the affected ranges OSV reports for one advisory and package
+/// when the published record is wrong. Versions inside the corrected
+/// ranges still block; the correction never removes a finding by id alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisoryRangeCorrection {
+    pub id: String,
+    pub ecosystem: Ecosystem,
+    pub package: String,
+    pub ranges: Vec<AdvisoryRange>,
+}
+
+/// OSV semver range: affected from `introduced` up to, excluding, `fixed`,
+/// or through `last_affected` inclusive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvisoryRange {
+    pub introduced: Option<String>,
+    pub fixed: Option<String>,
+    pub last_affected: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

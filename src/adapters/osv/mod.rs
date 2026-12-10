@@ -177,6 +177,120 @@ struct CachedQuery {
     findings: Vec<VulnerabilityFinding>,
 }
 
+/// Applies `policy.vulnerabilities.range_corrections` to another source: a
+/// finding is dropped only when the queried version falls outside every
+/// corrected range. Unparseable bounds keep the finding.
+pub struct RangeCorrectedSource {
+    inner: Box<dyn VulnerabilitySource>,
+    corrections: Vec<AdvisoryRangeCorrection>,
+}
+impl RangeCorrectedSource {
+    fn exclude(&self, ecosystem: &Ecosystem, name: &str, version: &str, id: &str) -> bool {
+        let Ok(version) = PackageVersionId::parse(ecosystem, version) else {
+            return false;
+        };
+        let matching: Vec<&AdvisoryRangeCorrection> = self
+            .corrections
+            .iter()
+            .filter(|c| {
+                c.id == id && c.ecosystem == *ecosystem && c.package == name && !c.ranges.is_empty()
+            })
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+        matching.iter().all(|correction| {
+            correction
+                .ranges
+                .iter()
+                .map(|range| range_contains(ecosystem, range, &version))
+                .all(|affected| affected == Some(false))
+        })
+    }
+}
+
+/// `None` when any bound is missing, unparseable, or inverted for the ecosystem.
+fn range_contains(
+    ecosystem: &Ecosystem,
+    range: &AdvisoryRange,
+    version: &PackageVersionId,
+) -> Option<bool> {
+    let parse = |text: &str| PackageVersionId::parse(ecosystem, text).ok();
+    let introduced = parse(range.introduced.as_deref().unwrap_or("0"))?;
+    let fixed = match range.fixed.as_deref() {
+        Some(text) => Some(parse(text)?),
+        None => None,
+    };
+    let last_affected = match range.last_affected.as_deref() {
+        Some(text) => Some(parse(text)?),
+        None => None,
+    };
+    let ordering = |other: &PackageVersionId| version.precedence_cmp(other).ok();
+    let bound_order =
+        |left: &PackageVersionId, right: &PackageVersionId| left.precedence_cmp(right).ok();
+    if let Some(fixed) = fixed.as_ref() {
+        if bound_order(&introduced, fixed)? != std::cmp::Ordering::Less {
+            return None;
+        }
+    }
+    if let Some(last) = last_affected.as_ref() {
+        if bound_order(&introduced, last)? == std::cmp::Ordering::Greater {
+            return None;
+        }
+    }
+    if let Some(fixed) = fixed.as_ref() {
+        if ordering(fixed)? != std::cmp::Ordering::Less {
+            return Some(false);
+        }
+    }
+    if let Some(last) = last_affected.as_ref() {
+        if ordering(last)? == std::cmp::Ordering::Greater {
+            return Some(false);
+        }
+    }
+    if ordering(&introduced)? == std::cmp::Ordering::Less {
+        return Some(false);
+    }
+    Some(true)
+}
+
+impl VulnerabilitySource for RangeCorrectedSource {
+    fn query(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        version: &PackageVersionId,
+    ) -> Result<Vec<VulnerabilityFinding>> {
+        let version_text = version.upstream().to_string();
+        self.query_version(ecosystem, name, &version_text)
+    }
+    fn query_version(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        version: &str,
+    ) -> Result<Vec<VulnerabilityFinding>> {
+        let findings = self.inner.query_version(ecosystem.clone(), name, version)?;
+        Ok(findings
+            .into_iter()
+            .filter(|finding| !self.exclude(&ecosystem, name, version, &finding.id))
+            .collect())
+    }
+}
+
+pub fn with_range_corrections(
+    inner: Box<dyn VulnerabilitySource>,
+    policy: &Policy,
+) -> Box<dyn VulnerabilitySource> {
+    if policy.vulnerabilities.range_corrections.is_empty() {
+        return inner;
+    }
+    Box::new(RangeCorrectedSource {
+        inner,
+        corrections: policy.vulnerabilities.range_corrections.clone(),
+    })
+}
+
 impl VulnerabilitySource for OsvVulnerabilitySource {
     fn query(
         &self,
@@ -375,6 +489,336 @@ pub fn score_to_severity(score: f64) -> Severity {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn vue_i18n_correction() -> AdvisoryRangeCorrection {
+        AdvisoryRangeCorrection {
+            id: "GHSA-mp7h-j8pr-w35w".into(),
+            ecosystem: Ecosystem::Npm,
+            package: "vue-i18n".into(),
+            ranges: vec![
+                AdvisoryRange {
+                    introduced: Some("7.0.0".into()),
+                    fixed: None,
+                    last_affected: Some("8.28.2".into()),
+                },
+                AdvisoryRange {
+                    introduced: Some("9.0.0".into()),
+                    fixed: Some("11.4.14".into()),
+                    last_affected: None,
+                },
+                AdvisoryRange {
+                    introduced: Some("12.0.0-alpha.1".into()),
+                    fixed: Some("12.0.0-alpha.5".into()),
+                    last_affected: None,
+                },
+            ],
+        }
+    }
+
+    fn finding(id: &str) -> VulnerabilityFinding {
+        VulnerabilityFinding {
+            source: "OSV".into(),
+            id: id.into(),
+            aliases: vec![],
+            severity: Severity::High,
+            summary: "x".into(),
+            modified: None,
+            withdrawn: None,
+        }
+    }
+
+    fn corrected(version: &str) -> Vec<VulnerabilityFinding> {
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-mp7h-j8pr-w35w")])),
+            corrections: vec![vue_i18n_correction()],
+        };
+        source
+            .query_version(Ecosystem::Npm, "vue-i18n", version)
+            .unwrap()
+    }
+
+    struct StubSource(Vec<VulnerabilityFinding>);
+    impl VulnerabilitySource for StubSource {
+        fn query(
+            &self,
+            _: Ecosystem,
+            _: &str,
+            _: &PackageVersionId,
+        ) -> Result<Vec<VulnerabilityFinding>> {
+            Ok(self.0.clone())
+        }
+        fn query_version(
+            &self,
+            _: Ecosystem,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<VulnerabilityFinding>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn corrected_ranges_drop_only_versions_outside_them() {
+        assert!(
+            corrected("11.4.25").is_empty(),
+            "fixed release must not be reported"
+        );
+        assert!(
+            corrected("11.4.14").is_empty(),
+            "first fixed release must not be reported"
+        );
+        assert_eq!(
+            corrected("11.4.13").len(),
+            1,
+            "last affected 11.x release must stay reported"
+        );
+        assert_eq!(corrected("9.0.0").len(), 1);
+        assert_eq!(
+            corrected("8.28.2").len(),
+            1,
+            "last affected 8.x release must stay reported"
+        );
+        assert!(
+            corrected("8.28.3").is_empty(),
+            "above the corrected 8.x bound must not be reported"
+        );
+        assert_eq!(corrected("12.0.0-alpha.4").len(), 1);
+        assert!(corrected("12.0.0-alpha.5").is_empty());
+    }
+
+    #[test]
+    fn corrections_apply_only_to_the_named_advisory_and_package() {
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-other")])),
+            corrections: vec![vue_i18n_correction()],
+        };
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "vue-i18n", "11.4.25")
+                .unwrap()
+                .len(),
+            1
+        );
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-mp7h-j8pr-w35w")])),
+            corrections: vec![vue_i18n_correction()],
+        };
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "other-package", "11.4.25")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unparseable_bounds_keep_the_finding() {
+        let correction = AdvisoryRangeCorrection {
+            id: "GHSA-x".into(),
+            ecosystem: Ecosystem::Npm,
+            package: "pkg".into(),
+            ranges: vec![AdvisoryRange {
+                introduced: Some("not-a-version".into()),
+                fixed: None,
+                last_affected: None,
+            }],
+        };
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-x")])),
+            corrections: vec![correction],
+        };
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "pkg", "1.0.0")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn no_corrections_leaves_the_source_untouched() {
+        let inner: Box<dyn VulnerabilitySource> =
+            Box::new(StubSource(vec![finding("GHSA-mp7h-j8pr-w35w")]));
+        let wrapped = with_range_corrections(inner, &Policy::default());
+        assert_eq!(
+            wrapped
+                .query_version(Ecosystem::Npm, "vue-i18n", "11.4.25")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn policy_corrections_are_applied_through_the_wrapper() {
+        let policy = Policy {
+            vulnerabilities: VulnerabilityPolicy {
+                block_severities: vec![Severity::High, Severity::Critical],
+                range_corrections: vec![vue_i18n_correction()],
+                ..VulnerabilityPolicy::default()
+            },
+            ..Policy::default()
+        };
+        let inner: Box<dyn VulnerabilitySource> =
+            Box::new(StubSource(vec![finding("GHSA-mp7h-j8pr-w35w")]));
+        let wrapped = with_range_corrections(inner, &policy);
+        assert!(wrapped
+            .query_version(Ecosystem::Npm, "vue-i18n", "11.4.25")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            wrapped
+                .query_version(Ecosystem::Npm, "vue-i18n", "11.4.13")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_ranges_never_suppress() {
+        let correction = AdvisoryRangeCorrection {
+            id: "GHSA-x".into(),
+            ecosystem: Ecosystem::Npm,
+            package: "pkg".into(),
+            ranges: vec![],
+        };
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-x")])),
+            corrections: vec![correction],
+        };
+        for version in ["0.0.1", "1.0.0", "99.0.0"] {
+            assert_eq!(
+                source
+                    .query_version(Ecosystem::Npm, "pkg", version)
+                    .unwrap()
+                    .len(),
+                1,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_upper_bound_keeps_the_finding() {
+        let correction = AdvisoryRangeCorrection {
+            id: "GHSA-x".into(),
+            ecosystem: Ecosystem::Npm,
+            package: "pkg".into(),
+            ranges: vec![AdvisoryRange {
+                introduced: Some("1.0.0".into()),
+                fixed: Some("not-a-version".into()),
+                last_affected: None,
+            }],
+        };
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-x")])),
+            corrections: vec![correction],
+        };
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "pkg", "0.5.0")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "pkg", "2.0.0")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn inverted_range_keeps_the_finding() {
+        let correction = AdvisoryRangeCorrection {
+            id: "GHSA-x".into(),
+            ecosystem: Ecosystem::Npm,
+            package: "pkg".into(),
+            ranges: vec![AdvisoryRange {
+                introduced: Some("5.0.0".into()),
+                fixed: Some("1.0.0".into()),
+                last_affected: None,
+            }],
+        };
+        let source = RangeCorrectedSource {
+            inner: Box::new(StubSource(vec![finding("GHSA-x")])),
+            corrections: vec![correction],
+        };
+        assert_eq!(
+            source
+                .query_version(Ecosystem::Npm, "pkg", "9.9.9")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn policy_deserialised_from_yaml_applies_corrections() {
+        let yaml = r#"
+vulnerabilities:
+  block_severities: [High, Critical]
+  range_corrections:
+    - id: GHSA-mp7h-j8pr-w35w
+      ecosystem: Npm
+      package: vue-i18n
+      ranges:
+        - introduced: "7.0.0"
+          last_affected: "8.28.2"
+        - introduced: "9.0.0"
+          fixed: "11.4.14"
+"#;
+        let policy: Policy = serde_norway::from_str(yaml).unwrap();
+        assert_eq!(policy.vulnerabilities.range_corrections.len(), 1);
+        let inner: Box<dyn VulnerabilitySource> =
+            Box::new(StubSource(vec![finding("GHSA-mp7h-j8pr-w35w")]));
+        let wrapped = with_range_corrections(inner, &policy);
+        assert!(wrapped
+            .query_version(Ecosystem::Npm, "vue-i18n", "11.4.25")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            wrapped
+                .query_version(Ecosystem::Npm, "vue-i18n", "11.4.13")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            wrapped
+                .query_version(Ecosystem::Npm, "vue-i18n", "8.28.2")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn policy_with_empty_ranges_keeps_every_finding() {
+        let yaml = r#"
+vulnerabilities:
+  range_corrections:
+    - id: GHSA-x
+      ecosystem: Npm
+      package: pkg
+      ranges: []
+"#;
+        let policy: Policy = serde_norway::from_str(yaml).unwrap();
+        let inner: Box<dyn VulnerabilitySource> = Box::new(StubSource(vec![finding("GHSA-x")]));
+        let wrapped = with_range_corrections(inner, &policy);
+        assert_eq!(
+            wrapped
+                .query_version(Ecosystem::Npm, "pkg", "1.0.0")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn vectors_use_database_severity_or_conservative_unknown() {
