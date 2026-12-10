@@ -553,10 +553,9 @@ impl Cgroup {
         if unsafe { libc::statfs(parent_c.as_ptr(), stat.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error()).context("cannot inspect cgroup parent");
         }
-        #[allow(clippy::unnecessary_cast)]
-        let f_type = unsafe { stat.assume_init() }.f_type as i64;
+        let f_type = i128::from(unsafe { stat.assume_init() }.f_type);
         ensure!(
-            f_type == libc::CGROUP2_SUPER_MAGIC as i64,
+            f_type == i128::from(libc::CGROUP2_SUPER_MAGIC),
             "worker parent must be on cgroup v2"
         );
         let mut nonce = [0; 16];

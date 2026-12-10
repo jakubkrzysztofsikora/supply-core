@@ -248,10 +248,7 @@ fn range_contains(
             return Some(false);
         }
     }
-    if ordering(&introduced)? == std::cmp::Ordering::Less {
-        return Some(false);
-    }
-    Some(true)
+    Some(ordering(&introduced)? != std::cmp::Ordering::Less)
 }
 
 impl VulnerabilitySource for RangeCorrectedSource {
