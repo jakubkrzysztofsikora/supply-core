@@ -26,6 +26,7 @@ use std::{
 };
 use tower_http::cors::{Any, CorsLayer};
 
+mod artifacts;
 mod detonations;
 
 const PUBLIC_STATUS_PAGE: &str = include_str!("../../../web/index.html");
@@ -249,6 +250,7 @@ fn server_routes(config: ServerConfig, mirror: Option<Router>) -> Router {
         .route("/api/v1/scan/github-actions", post(scan_github_actions))
         .merge(public)
         .merge(detonations::routes())
+        .merge(artifacts::routes())
         .with_state(state);
     Router::new()
         .fallback_service(server.merge(mirror.unwrap_or_default()))
@@ -903,7 +905,9 @@ async fn version_info(State(state): State<Arc<ServerConfig>>) -> Json<Value> {
         "download_base": "/api/v1/download",
         "artifacts": [
             "supply-core-linux-x86_64",
-            "supply-core-darwin-arm64"
+            "supply-core-darwin-arm64",
+            "sebix-tui-linux-x86_64",
+            "sebix-tui-darwin-arm64"
         ]
     }))
 }
